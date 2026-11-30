@@ -66,3 +66,54 @@ fn init_logging() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
 }
+
+/// Destroys a GLib source if it is still attached to the default main context.
+///
+/// Unlike [`gtk::glib::SourceId::remove`], this does not panic if the source
+/// has already fired or been removed.
+pub(super) fn remove_source(id: gtk::glib::SourceId) {
+    if let Some(source) = gtk::glib::MainContext::default().find_source_by_id(&id) {
+        source.destroy();
+    }
+}
+
+#[cfg(test)]
+pub(super) static GLIB_MAIN_CONTEXT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn remove_source_cancels_pending_and_ignores_already_fired() {
+        let _lock = GLIB_MAIN_CONTEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = gtk::glib::MainContext::default();
+
+        // Pending source is cancelled cleanly before it fires.
+        let fired = Rc::new(Cell::new(false));
+        let fired_c = fired.clone();
+        let pending = gtk::glib::timeout_add_local_once(Duration::from_secs(60), move || {
+            fired_c.set(true);
+        });
+        remove_source(pending);
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        assert!(!fired.get());
+
+        // Already-fired source does not panic when removed afterwards.
+        let done = Rc::new(Cell::new(false));
+        let done_c = done.clone();
+        let finished = gtk::glib::idle_add_local_once(move || {
+            done_c.set(true);
+        });
+        while !done.get() {
+            ctx.iteration(true);
+        }
+        remove_source(finished);
+    }
+}

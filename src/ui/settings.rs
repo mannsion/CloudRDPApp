@@ -259,7 +259,7 @@ impl Rows {
             let on_change = self.on_change.clone();
             Rc::new(move || {
                 if let Some(id) = pending.borrow_mut().take() {
-                    id.remove();
+                    super::remove_source(id);
                 }
                 if dirty.replace(false)
                     && let Some(row) = row_weak.upgrade()
@@ -276,7 +276,7 @@ impl Rows {
         row.connect_changed(move |_| {
             dirty.set(true);
             if let Some(id) = pending.borrow_mut().take() {
-                id.remove();
+                super::remove_source(id);
             }
             let pending_timer = pending.clone();
             let commit_timer = commit_now.clone();

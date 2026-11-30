@@ -475,20 +475,26 @@ impl App {
                 .button_label("View Log")
                 .timeout(10)
                 .build();
-            let sender = sender.clone();
+            let input = sender.input_sender().clone();
             let key = key.to_owned();
-            toast.connect_button_clicked(move |_| sender.input(AppMsg::Card(CardOutput::ViewLog(key.clone()))));
+            toast.connect_button_clicked(move |_| {
+                let _ = input.send(AppMsg::Card(CardOutput::ViewLog(key.clone())));
+            });
             self.toaster.add_toast(toast);
         }
     }
 
     fn ask_password(&self, key: &str, sender: &ComponentSender<Self>) {
         let storage = self.service.as_ref().map(Service::secret_storage).unwrap_or("the keyring");
-        let sender = sender.clone();
+        let input = sender.input_sender().clone();
         let key = key.to_owned();
         dialogs::ask_password(&self.window, &self.title_of(&key), storage, move |answer| match answer {
-            Some((password, remember)) => sender.input(AppMsg::PasswordGiven { key: key.clone(), password, remember }),
-            None => sender.input(AppMsg::PasswordCancelled(key.clone())),
+            Some((password, remember)) => {
+                let _ = input.send(AppMsg::PasswordGiven { key: key.clone(), password, remember });
+            }
+            None => {
+                let _ = input.send(AppMsg::PasswordCancelled(key.clone()));
+            }
         });
     }
 
@@ -556,27 +562,29 @@ impl App {
             SettingsTarget::Defaults => self.config.defaults.clone(),
             SettingsTarget::Resource { key, .. } => self.config.settings_for(key).clone(),
         };
-        let paths_sender = sender.clone();
+        let paths_input = sender.input_sender().clone();
         let context = SettingsContext {
             target: target.clone(),
             local_scale: self.local_scale(),
             clients: self.clients.clone(),
             client_paths: (target == SettingsTarget::Defaults)
                 .then(|| (self.config.sdl_client_path.clone(), self.config.x11_client_path.clone())),
-            on_paths: std::rc::Rc::new(move |sdl, x11| paths_sender.input(AppMsg::ClientPathsChanged(sdl, x11))),
+            on_paths: std::rc::Rc::new(move |sdl, x11| {
+                let _ = paths_input.send(AppMsg::ClientPathsChanged(sdl, x11));
+            }),
         };
-        let sender = sender.clone();
+        let input = sender.input_sender().clone();
         let dialog = settings::build(context, initial, move |settings| {
-            sender.input(AppMsg::SettingsChanged(target.clone(), settings));
+            let _ = input.send(AppMsg::SettingsChanged(target.clone(), settings));
         });
         dialog.present(Some(&self.window));
     }
 
     fn open_url(&self, url: &str, sender: &ComponentSender<Self>) {
-        let sender = sender.clone();
+        let input = sender.input_sender().clone();
         gtk::UriLauncher::new(url).launch(Some(&self.window), None::<&gtk::gio::Cancellable>, move |result| {
             if let Err(err) = result {
-                sender.input(AppMsg::Status(format!(
+                let _ = input.send(AppMsg::Status(format!(
                     "The browser could not be opened ({err}). Use Copy Link and open the address yourself."
                 )));
             }
@@ -614,9 +622,9 @@ impl Component for App {
         let widgets = view::build(&root, toaster.overlay_widget(), &sections_box, &sender);
         let log_viewer = LogViewer::builder().launch(root.clone().upcast()).detach();
         {
-            let sender = sender.clone();
+            let input = sender.input_sender().clone();
             root.connect_close_request(move |_| {
-                sender.input(AppMsg::Closing);
+                let _ = input.send(AppMsg::Closing);
                 gtk::glib::Propagation::Proceed
             });
         }
@@ -773,8 +781,10 @@ impl Component for App {
                 }
             }
             AppMsg::OpenRdpFile => {
-                let sender = sender.clone();
-                dialogs::choose_rdp_file(&self.window, move |path| sender.input(AppMsg::RdpFileChosen(path)));
+                let input = sender.input_sender().clone();
+                dialogs::choose_rdp_file(&self.window, move |path| {
+                    let _ = input.send(AppMsg::RdpFileChosen(path));
+                });
             }
             AppMsg::RdpFileChosen(path) => match std::fs::read(&path) {
                 Ok(bytes) => {
@@ -790,10 +800,13 @@ impl Component for App {
                 let dir = self.service.as_ref().map(Service::logs_dir).unwrap_or_else(paths::logs_dir);
                 let _ = std::fs::create_dir_all(&dir);
                 let launcher = gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir)));
-                let sender = sender.clone();
+                let input = sender.input_sender().clone();
                 launcher.launch(Some(&self.window), None::<&gtk::gio::Cancellable>, move |result| {
                     if let Err(err) = result {
-                        sender.input(AppMsg::Status(format!("The logs folder {} could not be opened: {err}.", dir.display())));
+                        let _ = input.send(AppMsg::Status(format!(
+                            "The logs folder {} could not be opened: {err}.",
+                            dir.display()
+                        )));
                     }
                 });
             }

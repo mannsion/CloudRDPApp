@@ -34,6 +34,7 @@ struct BarData {
     active_key: Option<String>,
     pinned: bool,
     collapse_timer: Option<gtk::glib::SourceId>,
+    collapse_generation: u64,
 }
 
 #[derive(Clone)]
@@ -156,9 +157,7 @@ impl SessionBar {
             sync_ui(ui, &self.data);
             expand(ui, &self.data);
             ui.window.present();
-            if !self.data.borrow().pinned {
-                schedule_collapse(ui, &self.data, COLLAPSE_INITIAL_MS);
-            }
+            schedule_collapse(ui, &self.data, COLLAPSE_INITIAL_MS);
         }
     }
 
@@ -212,6 +211,9 @@ impl SessionBar {
         if let Some(ui) = self.ui.take() {
             ui.window.close();
         }
+        // Closing the window can synchronously emit EventControllerMotion::leave
+        // while the widget references are still alive; ensure no timer survives.
+        cancel_collapse(&self.data);
     }
 }
 
@@ -377,9 +379,11 @@ fn wire_signals(
         let weak_ui = weak_ui.clone();
         let data_c = data.clone();
         ui.motion.connect_leave(move |_| {
-            if let Some(ui) = weak_ui.upgrade()
-                && !data_c.borrow().pinned
-            {
+            let should_schedule = {
+                let d = data_c.borrow();
+                !d.pinned && !d.entries.is_empty()
+            };
+            if should_schedule && let Some(ui) = weak_ui.upgrade() {
                 schedule_collapse(&ui, &data_c, COLLAPSE_LEAVE_MS);
             }
         });
@@ -432,41 +436,43 @@ fn wire_signals(
     }
 
     {
-        let sender = sender.clone();
-        home_button.connect_clicked(move |_| sender.input(AppMsg::RaiseWindow));
+        let input = sender.input_sender().clone();
+        home_button.connect_clicked(move |_| {
+            let _ = input.send(AppMsg::RaiseWindow);
+        });
     }
 
     {
-        let sender = sender.clone();
+        let input = sender.input_sender().clone();
         let data_c = data.clone();
         settings_button.connect_clicked(move |_| {
             if let Some(entry) = active_entry(&data_c.borrow()) {
-                sender.input(AppMsg::RaiseWindow);
+                let _ = input.send(AppMsg::RaiseWindow);
                 if entry.is_file {
-                    sender.input(AppMsg::ShowDefaults);
+                    let _ = input.send(AppMsg::ShowDefaults);
                 } else {
-                    sender.input(AppMsg::Card(CardOutput::Settings(entry.key)));
+                    let _ = input.send(AppMsg::Card(CardOutput::Settings(entry.key)));
                 }
             }
         });
     }
 
     {
-        let sender = sender.clone();
+        let input = sender.input_sender().clone();
         let data_c = data.clone();
         log_button.connect_clicked(move |_| {
             if let Some(entry) = active_entry(&data_c.borrow()) {
-                sender.input(AppMsg::Card(CardOutput::ViewLog(entry.key)));
+                let _ = input.send(AppMsg::Card(CardOutput::ViewLog(entry.key)));
             }
         });
     }
 
     {
-        let sender = sender.clone();
+        let input = sender.input_sender().clone();
         let data_c = data.clone();
         disconnect_button.connect_clicked(move |_| {
             if let Some(entry) = active_entry(&data_c.borrow()) {
-                sender.input(AppMsg::Card(CardOutput::Disconnect(entry.key)));
+                let _ = input.send(AppMsg::Card(CardOutput::Disconnect(entry.key)));
             }
         });
     }
@@ -534,8 +540,13 @@ fn sync_ui(ui: &BarUi, data: &Rc<RefCell<BarData>>) {
 }
 
 fn cancel_collapse(data: &Rc<RefCell<BarData>>) {
-    if let Some(id) = data.borrow_mut().collapse_timer.take() {
-        id.remove();
+    let timer = {
+        let mut d = data.borrow_mut();
+        d.collapse_generation = d.collapse_generation.wrapping_add(1);
+        d.collapse_timer.take()
+    };
+    if let Some(id) = timer {
+        super::remove_source(id);
     }
 }
 
@@ -555,17 +566,59 @@ fn collapse_now(ui: &BarUi, data: &Rc<RefCell<BarData>>) {
 
 fn schedule_collapse(ui: &BarUi, data: &Rc<RefCell<BarData>>, delay_ms: u64) {
     cancel_collapse(data);
-    if data.borrow().pinned {
-        return;
-    }
+    let generation = {
+        let mut d = data.borrow_mut();
+        if d.pinned || d.entries.is_empty() {
+            return;
+        }
+        d.collapse_generation = d.collapse_generation.wrapping_add(1);
+        d.collapse_generation
+    };
     let weak_ui = ui.downgrade();
     let data_weak = Rc::downgrade(data);
     let id = gtk::glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
-        let (Some(ui), Some(data)) = (weak_ui.upgrade(), data_weak.upgrade()) else { return };
-        data.borrow_mut().collapse_timer = None;
-        if !data.borrow().pinned && !ui.motion.contains_pointer() {
+        let Some(data) = data_weak.upgrade() else { return };
+        let should_collapse = {
+            let mut d = data.borrow_mut();
+            if d.collapse_generation != generation {
+                return;
+            }
+            d.collapse_timer = None;
+            !d.pinned && !d.entries.is_empty()
+        };
+        if should_collapse
+            && let Some(ui) = weak_ui.upgrade()
+            && !ui.motion.contains_pointer()
+        {
             collapse_now(&ui, &data);
         }
     });
     data.borrow_mut().collapse_timer = Some(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn cancel_collapse_handles_already_fired_timer_without_panicking() {
+        let _lock = super::super::GLIB_MAIN_CONTEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = gtk::glib::MainContext::default();
+        let data = Rc::new(RefCell::new(BarData::default()));
+        let fired = Rc::new(Cell::new(false));
+        let fired_c = fired.clone();
+        let id = gtk::glib::idle_add_local_once(move || {
+            fired_c.set(true);
+        });
+        data.borrow_mut().collapse_timer = Some(id);
+        while !fired.get() {
+            ctx.iteration(true);
+        }
+        // Regression test: previously calling cancel_collapse on a stale SourceId
+        // panicked inside glib::SourceId::remove().
+        cancel_collapse(&data);
+        assert!(data.borrow().collapse_timer.is_none());
+    }
 }
