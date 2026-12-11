@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/cloudrdp-engine"]
+default-members = ["."]
+
 [package]
 name = "cloudrdpapp"
 version = "0.1.0"

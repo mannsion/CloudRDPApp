@@ -7,6 +7,7 @@ BIN="cloudrdpapp"
 PREFIX="${HOME}/.local"
 UNINSTALL=0
 SKIP_CHECKS=0
+BUILD_FREERDP=auto
 
 usage() {
     cat <<'EOF'
@@ -16,10 +17,12 @@ Build and install CloudRDPApp (binary, desktop entry, icons, and ms-appx-web:
 URL handler) into PREFIX (default: ~/.local).
 
 Options:
-  --prefix <dir>   Install prefix (default: $HOME/.local)
-  --uninstall      Remove installed files and unregister the URL handler
-  --skip-checks    Skip the prerequisite version checks before building
-  -h, --help       Show this help and exit
+  --prefix <dir>      Install prefix (default: $HOME/.local)
+  --rebuild-freerdp   Rebuild CloudRDPApp's patched FreeRDP 3 toolchain
+  --skip-freerdp      Do not build patched FreeRDP (use system FreeRDP in PATH)
+  --uninstall         Remove installed files and unregister the URL handler
+  --skip-checks       Skip the prerequisite version checks before building
+  -h, --help          Show this help and exit
 EOF
 }
 
@@ -32,6 +35,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --prefix=*)
             PREFIX="${1#--prefix=}"
+            shift
+            ;;
+        --rebuild-freerdp)
+            BUILD_FREERDP=yes
+            shift
+            ;;
+        --skip-freerdp)
+            BUILD_FREERDP=no
             shift
             ;;
         --uninstall)
@@ -177,6 +188,7 @@ do_uninstall() {
         "${BINDIR}/${BIN}" --unregister-url-handler || true
     fi
     rm -f "${BINDIR}/${BIN}"
+    rm -f "${BINDIR}/cloudrdp-engine"
     rm -f "${DATADIR}/applications/${APP_ID}.desktop"
     rm -f "${DATADIR}/icons/hicolor/scalable/apps/${APP_ID}.svg"
     rm -f "${DATADIR}/icons/hicolor/symbolic/apps/${APP_ID}-symbolic.svg"
@@ -200,11 +212,32 @@ if (( ! SKIP_CHECKS )); then
     check_prerequisites
 fi
 
+BUNDLED_FREERDP="${HOME}/.local/lib/cloudrdpapp/freerdp/bin/sdl-freerdp3"
+if [[ "$BUILD_FREERDP" == "yes" ]] || [[ "$BUILD_FREERDP" == "auto" && ! -x "$BUNDLED_FREERDP" ]]; then
+    if [[ -x "${SCRIPT_DIR}/build-freerdp.sh" ]] && command -v cmake >/dev/null 2>&1; then
+        echo "Building CloudRDPApp's patched FreeRDP 3 toolchain..."
+        "${SCRIPT_DIR}/build-freerdp.sh"
+    fi
+fi
+
 echo "Building CloudRDPApp (release)..."
 cargo build --release --locked
 
+ENGINE_BUILT=0
+if command -v glslc >/dev/null 2>&1 || command -v glslangValidator >/dev/null 2>&1; then
+    echo "Building native Wayland + Vulkan engine (cloudrdp-engine, release)..."
+    if cargo build --release --locked -p cloudrdp-engine; then
+        ENGINE_BUILT=1
+    else
+        echo "Warning: cloudrdp-engine failed to build; continuing with SDL/X11 FreeRDP clients." >&2
+    fi
+fi
+
 echo "Installing to ${PREFIX}..."
 install -Dm755 "target/release/${BIN}" "${BINDIR}/${BIN}"
+if (( ENGINE_BUILT )); then
+    install -Dm755 "target/release/cloudrdp-engine" "${BINDIR}/cloudrdp-engine"
+fi
 install -Dm644 "data/${APP_ID}.desktop" "${DATADIR}/applications/${APP_ID}.desktop"
 install -Dm644 "data/icons/hicolor/scalable/apps/${APP_ID}.svg" \
     "${DATADIR}/icons/hicolor/scalable/apps/${APP_ID}.svg"

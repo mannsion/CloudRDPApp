@@ -1,0 +1,689 @@
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index e28e497..55393d8 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -19,8 +19,10 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cerrno>
+ #include <cmath>
+ #include <cfloat>
++#include <cstdlib>
+ 
+ #include "sdl_context.hpp"
+ #include "sdl_config.hpp"
+@@ -39,10 +41,27 @@
+ static constexpr auto sdl_allow_screensaver = "sdl-allow-screensaver";
+ static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
+ 
++static Uint64 configuredMouseIntervalNs()
++{
++	constexpr Uint64 defaultMs = 8;
++	const char* env = SDL_getenv("FREERDP_SDL_MOUSE_INTERVAL_MS");
++	if (!env || (env[0] == '\0'))
++		return SDL_MS_TO_NS(defaultMs);
++
++	char* end = nullptr;
++	errno = 0;
++	const long parsed = std::strtol(env, &end, 10);
++	if ((errno != 0) || (end == env) || (*end != '\0') || (parsed < 0))
++		return SDL_MS_TO_NS(defaultMs);
++
++	const Uint64 clampedMs = std::min<Uint64>(static_cast<Uint64>(parsed), 100);
++	return SDL_MS_TO_NS(clampedMs);
++}
++
+ SdlContext::SdlContext(rdpContext* context)
+     : _context(context), _log(WLog_Get(CLIENT_TAG("SDL"))), _cursor(nullptr, sdl_Pointer_FreeCopy),
+       _rdpThreadRunning(false), _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this),
+-      _clip(this), _rail(this), _dialog(_log)
++      _clip(this), _rail(this), _dialog(_log), _mouseMotionIntervalNs(configuredMouseIntervalNs())
+ {
+ 	WINPR_ASSERT(context);
+ 	setMetadata();
+@@ -127,6 +146,7 @@ int SdlContext::join()
+ void SdlContext::cleanup()
+ {
+ 	std::unique_lock lock(_critical);
++	_pendingMotion = {};
+ 	_windows.clear();
+ 	_dialog.destroy();
+ 	_primary.reset();
+@@ -824,14 +844,9 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 		 */
+ 		if (freerdp_focus_required(instance))
+ 		{
+-			auto ctx = get_context(context());
+-			WINPR_ASSERT(ctx);
+-
+-			auto& input = ctx->getInputChannelContext();
+-			if (!input.keyboard_focus_in())
+-				break;
+-			if (!input.keyboard_focus_in())
+-				break;
++			/* Defer focus-in to the SDL main thread so SDL_GetModState/SDL_GetMouseState/
++			 * SDL_GetMouseFocus and renderer coordinate conversion never race with rendering. */
++			std::ignore = sdl_push_user_event(SDL_EVENT_USER_FOCUS_IN);
+ 		}
+ 
+ 		const DWORD nCount = freerdp_get_event_handles(context(), handles, ARRAYSIZE(handles));
+@@ -1271,6 +1286,60 @@ static bool onWindowEdge(SDL_WindowID id, float x, float y)
+ 	       (y >= static_cast<float>(h - 1));
+ }
+ 
++bool SdlContext::dispatchMouseMotion(const SDL_MouseMotionEvent& ev)
++{
++	if (!getWindowForId(ev.windowID))
++		return true; /* Event for an untracked window (e.g. closed dialog) */
++	SDL_Event copy{};
++	copy.motion = ev;
++	if (!eventToPixelCoordinates(ev.windowID, copy))
++		return true;
++	removeLocalScaling(copy.motion.x, copy.motion.y);
++	removeLocalScaling(copy.motion.xrel, copy.motion.yrel);
++	applyMonitorOffset(copy.motion.windowID, copy.motion.x, copy.motion.y);
++
++	return SdlTouch::handleEvent(this, copy.motion);
++}
++
++bool SdlContext::flushPendingMouseMotion(bool force)
++{
++	if (!_pendingMotion.active)
++		return true;
++
++	const Uint64 now = SDL_GetTicksNS();
++	if (!force && (_lastMouseSendNs != 0) && (now >= _lastMouseSendNs) &&
++	    ((now - _lastMouseSendNs) < _mouseMotionIntervalNs))
++		return true;
++
++	const SDL_MouseMotionEvent ev = _pendingMotion.ev;
++	_pendingMotion.active = false;
++	_pendingMotion.ev = {};
++
++	if (!isConnected())
++		return true;
++
++	_lastMouseSendNs = now;
++	return dispatchMouseMotion(ev);
++}
++
++int SdlContext::pendingMouseWaitMs() const
++{
++	if (!_pendingMotion.active || (_mouseMotionIntervalNs == 0))
++		return 1000;
++
++	const Uint64 now = SDL_GetTicksNS();
++	if ((_lastMouseSendNs == 0) || (now < _lastMouseSendNs))
++		return 1;
++
++	const Uint64 elapsed = now - _lastMouseSendNs;
++	if (elapsed >= _mouseMotionIntervalNs)
++		return 0;
++
++	const Uint64 remainingNs = _mouseMotionIntervalNs - elapsed;
++	const Uint64 remainingMs = (remainingNs + SDL_NS_PER_MS - 1) / SDL_NS_PER_MS;
++	return static_cast<int>(std::min<Uint64>(remainingMs, 1000));
++}
++
+ bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
+ {
+ 	SDL_Event copy{};
+@@ -1296,13 +1365,46 @@ bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
+ 
+ 	if (!getWindowForId(ev.windowID))
+ 		return true; /* Event for an untracked window (e.g. closed dialog) */
+-	if (!eventToPixelCoordinates(ev.windowID, copy))
+-		return true;
+-	removeLocalScaling(copy.motion.x, copy.motion.y);
+-	removeLocalScaling(copy.motion.xrel, copy.motion.yrel);
+-	applyMonitorOffset(copy.motion.windowID, copy.motion.x, copy.motion.y);
+ 
+-	return SdlTouch::handleEvent(this, copy.motion);
++	getInputChannelContext().syncPressedButtons(ev.state);
++
++	if (_mouseMotionIntervalNs == 0)
++		return dispatchMouseMotion(ev);
++
++	const Uint64 now = SDL_GetTicksNS();
++	if (_pendingMotion.active &&
++	    ((_pendingMotion.ev.windowID != ev.windowID) || (_pendingMotion.ev.state != ev.state)))
++	{
++		if (!flushPendingMouseMotion(true))
++			return false;
++	}
++
++	if (!_pendingMotion.active &&
++	    ((_lastMouseSendNs == 0) ||
++	     ((now >= _lastMouseSendNs) && ((now - _lastMouseSendNs) >= _mouseMotionIntervalNs))))
++	{
++		_lastMouseSendNs = now;
++		return dispatchMouseMotion(ev);
++	}
++
++	if (_pendingMotion.active)
++	{
++		const float xrel = _pendingMotion.ev.xrel + ev.xrel;
++		const float yrel = _pendingMotion.ev.yrel + ev.yrel;
++		_pendingMotion.ev = ev;
++		_pendingMotion.ev.xrel = xrel;
++		_pendingMotion.ev.yrel = yrel;
++	}
++	else
++	{
++		_pendingMotion.active = true;
++		_pendingMotion.ev = ev;
++	}
++
++	if ((now >= _lastMouseSendNs) && ((now - _lastMouseSendNs) >= _mouseMotionIntervalNs))
++		return flushPendingMouseMotion(true);
++
++	return true;
+ }
+ 
+ bool SdlContext::handleEvent(const SDL_MouseWheelEvent& ev)
+@@ -1534,6 +1636,10 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ 		return true;
+ 	removeLocalScaling(copy.button.x, copy.button.y);
+ 	applyMonitorOffset(copy.button.windowID, copy.button.x, copy.button.y);
++	WLog_Print(getWLog(), WLOG_DEBUG, "mouse button %u %s: win=(%.1f,%.1f) -> rdp=(%.1f,%.1f)",
++	           ev.button, (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) ? "down" : "up",
++	           static_cast<double>(ev.x), static_cast<double>(ev.y),
++	           static_cast<double>(copy.button.x), static_cast<double>(copy.button.y));
+ 	return SdlTouch::handleEvent(this, copy.button);
+ }
+ 
+@@ -1717,6 +1823,20 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 	if ((ev.type >= SDL_EVENT_WINDOW_FIRST) && (ev.type <= SDL_EVENT_WINDOW_LAST))
+ 	{
+ 		const auto& wev = ev.window;
++		switch (wev.type)
++		{
++			case SDL_EVENT_WINDOW_MOUSE_LEAVE:
++			case SDL_EVENT_WINDOW_FOCUS_LOST:
++			case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
++			case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
++				std::ignore = flushPendingMouseMotion(true);
++				break;
++			case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
++				_pendingMotion = {};
++				break;
++			default:
++				break;
++		}
+ 		return handleEvent(wev);
+ 	}
+ 	switch (ev.type)
+@@ -1738,6 +1858,8 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 		case SDL_EVENT_FINGER_UP:
+ 		case SDL_EVENT_FINGER_MOTION:
+ 		{
++			if (!flushPendingMouseMotion(true))
++				return false;
+ 			const auto& cev = ev.tfinger;
+ 			return handleEvent(cev);
+ 		}
+@@ -1750,11 +1872,15 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+ 		case SDL_EVENT_MOUSE_BUTTON_UP:
+ 		{
++			if (!flushPendingMouseMotion(true))
++				return false;
+ 			const auto& cev = ev.button;
+ 			return handleEvent(cev);
+ 		}
+ 		case SDL_EVENT_MOUSE_WHEEL:
+ 		{
++			if (!flushPendingMouseMotion(true))
++				return false;
+ 			const auto& cev = ev.wheel;
+ 			return handleEvent(cev);
+ 		}
+@@ -1766,6 +1892,8 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 		case SDL_EVENT_KEY_DOWN:
+ 		case SDL_EVENT_KEY_UP:
+ 		{
++			if (!flushPendingMouseMotion(true))
++				return false;
+ 			const auto& cev = ev.key;
+ 			return getInputChannelContext().handleEvent(cev);
+ 		}
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 095afa4..604e077 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -149,6 +149,8 @@ class SdlContext
+ 	                                      bool round = false);
+ 
+ 	[[nodiscard]] bool handleEvent(const SDL_Event& ev);
++	[[nodiscard]] bool flushPendingMouseMotion(bool force = true);
++	[[nodiscard]] int pendingMouseWaitMs() const;
+ 
+ 	[[nodiscard]] COMMAND_LINE_ARGUMENT_A* args();
+ 	[[nodiscard]] size_t argsCount() const;
+@@ -188,6 +190,7 @@ class SdlContext
+ 	[[nodiscard]] bool handleEvent(const SDL_DisplayEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseButtonEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseMotionEvent& ev);
++	[[nodiscard]] bool dispatchMouseMotion(const SDL_MouseMotionEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseWheelEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_TouchFingerEvent& ev);
+ 
+@@ -268,6 +271,14 @@ class SdlContext
+ 	std::vector<COMMAND_LINE_ARGUMENT_A> _args;
+ 	std::optional<bool> _connectionDialog;
+ 	std::optional<bool> _allowScreenSaver;
++	struct PendingMouseMotion
++	{
++		bool active = false;
++		SDL_MouseMotionEvent ev = {};
++	} _pendingMotion;
++	Uint64 _lastMouseSendNs = 0;
++	Uint64 _mouseMotionIntervalNs = SDL_MS_TO_NS(8);
++
+ 	std::vector<rdpPointer*> _valid_pointers;
+ 	bool _credentialsRead = false;
+ };
+diff --git a/client/SDL/SDL3/sdl_disp.cpp b/client/SDL/SDL3/sdl_disp.cpp
+index 40465c5..a966dc3 100644
+--- a/client/SDL/SDL3/sdl_disp.cpp
++++ b/client/SDL/SDL3/sdl_disp.cpp
+@@ -418,6 +418,8 @@ bool sdlDispContext::handleEvent(const SDL_WindowEvent& ev)
+ 			return _sdl->getInputChannelContext().keyboard_focus_in();
+ 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
+ 			return _sdl->getInputChannelContext().keyboard_focus_in();
++		case SDL_EVENT_WINDOW_FOCUS_LOST:
++			return _sdl->getInputChannelContext().keyboard_focus_out(ev.windowID);
+ 
+ 		default:
+ 			return true;
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 9253425..67c5380 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -167,18 +167,25 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 	{
+ 		while (!sdl->shallAbort())
+ 		{
++			if (!sdl->flushPendingMouseMotion(false))
++				throw ErrorMsg{ -1, SDL_EVENT_MOUSE_MOTION, "sdl->flushPendingMouseMotion" };
++
+ 			SDL_Event windowEvent = {};
+-			while (!sdl->shallAbort() && SDL_WaitEventTimeout(nullptr, 1000))
++			while (!sdl->shallAbort() && SDL_WaitEventTimeout(nullptr, sdl->pendingMouseWaitMs()))
+ 			{
++				if (!sdl->flushPendingMouseMotion(false))
++					throw ErrorMsg{ -1, SDL_EVENT_MOUSE_MOTION, "sdl->flushPendingMouseMotion" };
++
+ 				/* Only poll standard SDL events and SDL_EVENT_USERS meant to create
+ 				 * dialogs. do not process the dialog return value events here.
+ 				 */
+ 				const int prc = SDL_PeepEvents(&windowEvent, 1, SDL_GETEVENT, SDL_EVENT_FIRST,
+ 				                               SDL_EVENT_USER_RETRY_DIALOG);
+-				if (prc < 0)
++				if (prc <= 0)
+ 				{
+-					if (sdl_log_error(prc, sdl->getWLog(), "SDL_PeepEvents"))
+-						continue;
++					if (prc < 0)
++						std::ignore = sdl_log_error(prc, sdl->getWLog(), "SDL_PeepEvents");
++					continue;
+ 				}
+ 
+ 				WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
+@@ -310,6 +317,20 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 						sdl->getRailChannelContext().handleLocalMoveRequested(id, moveType);
+ 					}
+ 					break;
++					case SDL_EVENT_USER_KBD_INDICATORS:
++						sdl->getInputChannelContext().applyKeyboardIndicators(
++						    static_cast<UINT16>(windowEvent.user.code));
++						break;
++					case SDL_EVENT_USER_FOCUS_IN:
++					{
++						if (sdl->isConnected())
++						{
++							auto& input = sdl->getInputChannelContext();
++							if (!input.keyboard_focus_in() || !input.keyboard_focus_in())
++								throw ErrorMsg{ -1, windowEvent.type, "input.keyboard_focus_in" };
++						}
++					}
++					break;
+ 					case SDL_EVENT_USER_QUIT:
+ 					default:
+ 						break;
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 7be29cd..2a10955 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -333,6 +333,8 @@ bool sdlInput::keyboard_focus_in()
+ 	auto input = _sdl->context()->input;
+ 	WINPR_ASSERT(input);
+ 
++	releaseStuckButtons(SDL_GetMouseState(nullptr, nullptr), true);
++
+ 	auto syncFlags = sdl_get_kbd_flags();
+ 	if (!freerdp_input_send_focus_in_event(input, WINPR_ASSERTING_INT_CAST(uint16_t, syncFlags)))
+ 		return false;
+@@ -350,12 +352,124 @@ bool sdlInput::keyboard_focus_in()
+ 	                                        static_cast<Sint32>(pos.x), static_cast<Sint32>(pos.y));
+ }
+ 
+-/* This function is called to update the keyboard indicator LED */
+-BOOL sdlInput::keyboard_set_indicators(rdpContext* context, UINT16 led_flags)
++bool sdlInput::keyboard_focus_out(Uint32 windowID)
+ {
+-	WINPR_UNUSED(context);
++	auto* focused = SDL_GetKeyboardFocus();
++	if (focused && (SDL_GetWindowID(focused) != windowID) &&
++	    _sdl->getWindowForId(SDL_GetWindowID(focused)))
++		return true;
++
++	std::ignore = _sdl->flushPendingMouseMotion(true);
++	releaseAllPressedButtons();
++	releaseAllPressedKeys();
++	_swallowedHotkeys.clear();
++
++	if (_sdl->grabKeyboard())
++		std::ignore = keyboard_grab(windowID, false);
++
++	return true;
++}
++
++void sdlInput::releaseAllPressedKeys()
++{
++	if (_pressedKeys.empty())
++		return;
++
++	auto* input = _sdl->context()->input;
++	if (!input || !_sdl->isConnected())
++	{
++		_pressedKeys.clear();
++		return;
++	}
+ 
+-	SDL_Keymod state = SDL_KMOD_NONE;
++	const auto keys = std::move(_pressedKeys);
++	_pressedKeys.clear();
++	for (const UINT32 scancode : keys)
++		std::ignore = freerdp_input_send_keyboard_event_ex(input, FALSE, FALSE, scancode);
++}
++
++void sdlInput::releaseStuckButtons(SDL_MouseButtonFlags heldMask, bool logWarning)
++{
++	auto* cctx = _sdl->common();
++	if (!cctx || !_sdl->isConnected())
++		return;
++
++	struct ButtonMap
++	{
++		size_t index;
++		SDL_MouseButtonFlags sdlMask;
++		UINT16 rdpFlag;
++		bool extended;
++	};
++	static constexpr std::array<ButtonMap, 5> buttons = { {
++		{ 0, SDL_BUTTON_LMASK, PTR_FLAGS_BUTTON1, false },
++		{ 1, SDL_BUTTON_RMASK, PTR_FLAGS_BUTTON2, false },
++		{ 2, SDL_BUTTON_MMASK, PTR_FLAGS_BUTTON3, false },
++		{ 3, SDL_BUTTON_X1MASK, PTR_XFLAGS_BUTTON1, true },
++		{ 4, SDL_BUTTON_X2MASK, PTR_XFLAGS_BUTTON2, true },
++	} };
++
++	bool flushed = false;
++	for (const auto& btn : buttons)
++	{
++		if (cctx->pressed_buttons[btn.index] && ((heldMask & btn.sdlMask) == 0))
++		{
++			if (!flushed)
++			{
++				std::ignore = _sdl->flushPendingMouseMotion(true);
++				flushed = true;
++			}
++			const BOOL relative =
++			    freerdp_client_use_relative_mouse_events(cctx) && !_sdl->hasCursor();
++			const INT32 x = relative ? 0 : cctx->lastX;
++			const INT32 y = relative ? 0 : cctx->lastY;
++			if (logWarning)
++				WLog_Print(_sdl->getWLog(), WLOG_WARN,
++				           "Releasing stuck mouse button index %" PRIuz " at (%" PRId32 ",%" PRId32
++				           ")",
++				           btn.index, x, y);
++			if (btn.extended)
++				std::ignore =
++				    freerdp_client_send_extended_button_event(cctx, relative, btn.rdpFlag, x, y);
++			else
++				std::ignore =
++				    freerdp_client_send_button_event(cctx, relative, btn.rdpFlag, x, y);
++		}
++	}
++}
++
++void sdlInput::releaseAllPressedButtons()
++{
++	releaseStuckButtons(0, false);
++}
++
++void sdlInput::syncPressedButtons(SDL_MouseButtonFlags eventState)
++{
++	auto* cctx = _sdl->common();
++	if (!cctx || !_sdl->isConnected())
++		return;
++
++	bool anyPressed = false;
++	for (const BOOL pressed : cctx->pressed_buttons)
++	{
++		if (pressed)
++		{
++			anyPressed = true;
++			break;
++		}
++	}
++	if (!anyPressed)
++		return;
++
++	const SDL_MouseButtonFlags held = eventState | SDL_GetMouseState(nullptr, nullptr);
++	releaseStuckButtons(held, true);
++}
++
++void sdlInput::applyKeyboardIndicators(UINT16 led_flags)
++{
++	const SDL_Keymod lockMask =
++	    SDL_KMOD_NUM | SDL_KMOD_CAPS | SDL_KMOD_SCROLL | SDL_KMOD_LEVEL5;
++	SDL_Keymod state = SDL_GetModState() & static_cast<SDL_Keymod>(~lockMask);
+ 
+ 	if ((led_flags & KBD_SYNC_NUM_LOCK) != 0)
+ 		state |= SDL_KMOD_NUM;
+@@ -367,7 +481,13 @@ BOOL sdlInput::keyboard_set_indicators(rdpContext* context, UINT16 led_flags)
+ 		state |= SDL_KMOD_LEVEL5;
+ 
+ 	SDL_SetModState(state);
++}
+ 
++/* This function is called to update the keyboard indicator LED */
++BOOL sdlInput::keyboard_set_indicators(rdpContext* context, UINT16 led_flags)
++{
++	WINPR_UNUSED(context);
++	std::ignore = sdl_push_user_event(SDL_EVENT_USER_KBD_INDICATORS, static_cast<int>(led_flags));
+ 	return TRUE;
+ }
+ 
+@@ -586,22 +706,32 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 	 * before a modifier. */
+ 	const SDL_Keymod mods = ev.mod;
+ 
++	if ((ev.type == SDL_EVENT_KEY_UP) && (_swallowedHotkeys.erase(ev.scancode) > 0))
++		return true;
++
+ 	if (_hotkeysEnabled && (mods & _hotkeyModmask) == _hotkeyModmask)
+ 	{
+ 		if (ev.type == SDL_EVENT_KEY_DOWN)
+ 		{
++			if (ev.repeat && (_swallowedHotkeys.count(ev.scancode) > 0))
++				return true;
++
+ 			if (ev.scancode == _hotkeyFullscreen)
+ 			{
++				_swallowedHotkeys.insert(ev.scancode);
+ 				WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s+<%s> pressed, toggling fullscreen state",
+ 				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyFullscreen));
++				releaseAllPressedKeys();
+ 				if (!keyboard_sync_state())
+ 					return false;
+ 				return _sdl->toggleFullscreen();
+ 			}
+ 			if (ev.scancode == _hotkeyResizable)
+ 			{
++				_swallowedHotkeys.insert(ev.scancode);
+ 				WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s+<%s> pressed, toggling resizeable state",
+ 				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyResizable));
++				releaseAllPressedKeys();
+ 				if (!keyboard_sync_state())
+ 					return false;
+ 				return _sdl->toggleResizeable();
+@@ -609,16 +739,20 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 
+ 			if (ev.scancode == _hotkeyGrab)
+ 			{
++				_swallowedHotkeys.insert(ev.scancode);
+ 				WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s+<%s> pressed, toggling grab state",
+ 				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyGrab));
++				releaseAllPressedKeys();
+ 				if (!keyboard_sync_state())
+ 					return false;
+ 				return keyboard_grab(ev.windowID, !_sdl->grabKeyboard());
+ 			}
+ 			if (ev.scancode == _hotkeyDisconnect)
+ 			{
++				_swallowedHotkeys.insert(ev.scancode);
+ 				WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s+<%s> pressed, disconnecting RDP session",
+ 				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyDisconnect));
++				releaseAllPressedKeys();
+ 				if (!keyboard_sync_state())
+ 					return false;
+ 				std::ignore = _sdl->abortConnect();
+@@ -626,8 +760,10 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 			}
+ 			if (ev.scancode == _hotkeyMinimize)
+ 			{
++				_swallowedHotkeys.insert(ev.scancode);
+ 				WLog_Print(_sdl->getWLog(), WLOG_INFO, "%s+<%s> pressed, minimizing client",
+ 				           masktostr(_hotkeyModmask).c_str(), sdl_scancode_name(_hotkeyMinimize));
++				releaseAllPressedKeys();
+ 				if (!keyboard_sync_state())
+ 					return false;
+ 				return _sdl->setMinimized();
+@@ -656,6 +792,7 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 		           ev.scancode, scancode, sc, ex ? " extended" : "");
+ 	}
+ #endif
++	const bool down = (ev.type == SDL_EVENT_KEY_DOWN);
+ 	if (freerdp_settings_get_bool(_sdl->context()->settings, FreeRDP_UnicodeInput))
+ 	{
+ 		/* With key_event false the keycode follows the layout, also for non-Latin ones, where key
+@@ -664,12 +801,24 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 		std::array<char, 5> str = {};
+ 		if ((key >= 0x20) && (key != SDLK_DELETE) && (key <= 0x10FFFF))
+ 			std::ignore = SDL_UCS4ToUTF8(key, str.data());
+-		return freerdp_client_send_key_as_unicode(
+-		    _sdl->common(), (ev.type == SDL_EVENT_KEY_DOWN) ? 0 : KBD_FLAGS_RELEASE, str.data(),
+-		    scancode, sdl_get_kbd_modmask(mods));
++		if ((scancode != RDP_SCANCODE_UNKNOWN) && (str[0] == '\0'))
++		{
++			if (down)
++				_pressedKeys.insert(scancode);
++			else
++				_pressedKeys.erase(scancode);
++		}
++		return freerdp_client_send_key_as_unicode(_sdl->common(), down ? 0 : KBD_FLAGS_RELEASE,
++		                                          str.data(), scancode, sdl_get_kbd_modmask(mods));
++	}
++	if (scancode != RDP_SCANCODE_UNKNOWN)
++	{
++		if (down)
++			_pressedKeys.insert(scancode);
++		else
++			_pressedKeys.erase(scancode);
+ 	}
+-	return freerdp_input_send_keyboard_event_ex(_sdl->context()->input,
+-	                                            ev.type == SDL_EVENT_KEY_DOWN, ev.repeat, scancode);
++	return freerdp_input_send_keyboard_event_ex(_sdl->context()->input, down, ev.repeat, scancode);
+ }
+ 
+ bool sdlInput::keyboard_grab(Uint32 windowID, bool enable)
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index d1fdadb..78376fd 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -22,6 +22,7 @@
+ #include <string>
+ #include <map>
+ #include <list>
++#include <set>
+ #include <atomic>
+ 
+ #include <winpr/wtypes.h>
+@@ -46,6 +47,11 @@ class sdlInput
+ 
+ 	[[nodiscard]] bool keyboard_sync_state();
+ 	[[nodiscard]] bool keyboard_focus_in();
++	[[nodiscard]] bool keyboard_focus_out(Uint32 windowID);
++	void applyKeyboardIndicators(UINT16 led_flags);
++	void releaseAllPressedKeys();
++	void releaseAllPressedButtons();
++	void syncPressedButtons(SDL_MouseButtonFlags eventState);
+ 
+ 	[[nodiscard]] bool handleEvent(const SDL_KeyboardEvent& ev);
+ 
+@@ -68,6 +74,7 @@ class sdlInput
+ 	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
+ 
+ 	[[nodiscard]] UINT32 scancode_to_rdp(Uint32 scancode);
++	void releaseStuckButtons(SDL_MouseButtonFlags heldMask, bool logWarning);
+ 
+ 	SdlContext* _sdl = nullptr;
+ 	Uint32 _lastWindowID = 0;
+@@ -81,4 +88,6 @@ class sdlInput
+ 	uint32_t _hotkeyDisconnect = 0;
+ 	uint32_t _hotkeyMinimize = 0;
+ 	FREERDP_REMAP_TABLE* _remapTable = nullptr;
++	std::set<UINT32> _pressedKeys;
++	std::set<Uint32> _swallowedHotkeys;
+ };
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index ec8267a..994a85c 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -154,6 +154,10 @@ bool sdl_push_user_event(Uint32 type, ...)
+ 			event->data1 = reinterpret_cast<void*>(static_cast<uintptr_t>(va_arg(ap, UINT32)));
+ 			event->code = va_arg(ap, int); /* RAIL_WMSZ_* move/resize type */
+ 			break;
++		case SDL_EVENT_USER_KBD_INDICATORS:
++			event->code = va_arg(ap, int);
++			break;
++		case SDL_EVENT_USER_FOCUS_IN:
+ 		case SDL_EVENT_USER_WINDOW_MINIMIZE:
+ 		case SDL_EVENT_USER_QUIT:
+ 		case SDL_EVENT_USER_POINTER_NULL:
+@@ -413,6 +417,8 @@ namespace sdl::utils
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_POSITION);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_SET);
+ 			EV_CASE_STR(SDL_EVENT_USER_RAIL_MOVE);
++			EV_CASE_STR(SDL_EVENT_USER_KBD_INDICATORS);
++			EV_CASE_STR(SDL_EVENT_USER_FOCUS_IN);
+ 			EV_CASE_STR(SDL_EVENT_USER_QUIT);
+ 
+ 			EV_CASE_STR(SDL_EVENT_LAST);
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index e9a7768..3c017d7 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -46,6 +46,8 @@ enum
+ 	SDL_EVENT_USER_POINTER_POSITION,
+ 	SDL_EVENT_USER_POINTER_SET,
+ 	SDL_EVENT_USER_RAIL_MOVE,
++	SDL_EVENT_USER_KBD_INDICATORS,
++	SDL_EVENT_USER_FOCUS_IN,
+ 	SDL_EVENT_USER_QUIT,
+ 	SDL_EVENT_USER_CERT_DIALOG,
+ 	SDL_EVENT_USER_SHOW_DIALOG,

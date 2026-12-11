@@ -22,7 +22,7 @@ use super::settings::{self, SettingsContext, SettingsTarget};
 use super::view::{self, AppWidgets};
 use crate::auth::Account;
 use crate::backend::{Backend, BackendError, Clients, OpenUrl, StatusSink};
-use crate::config::{ClientKind, Config, ConnectionBar, ConnectionSettings};
+use crate::config::{ClientKind, Config, ConnectionBar, ConnectionSettings, FramePacing, GraphicsCodec};
 use crate::feed::{Feed, Resource, ResourceKind};
 use crate::paths;
 use crate::rdp::RdpFile;
@@ -45,6 +45,20 @@ fn exit_line(code: Option<i32>) -> String {
     match code {
         Some(code) => format!("--- FreeRDP ended with exit code {code} ---"),
         None => "--- FreeRDP was stopped ---".to_owned(),
+    }
+}
+
+fn session_profile_hint(settings: &ConnectionSettings) -> String {
+    let codec = match settings.graphics.codec {
+        GraphicsCodec::Avc444 => "AVC 4:4:4",
+        GraphicsCodec::Avc420 => "AVC 4:2:0",
+        GraphicsCodec::Progressive => "RemoteFX",
+        GraphicsCodec::Legacy => "Legacy",
+    };
+    if settings.graphics.frame_pacing == FramePacing::Unthrottled {
+        format!("{codec} · Low latency")
+    } else {
+        codec.to_owned()
     }
 }
 
@@ -502,10 +516,11 @@ impl App {
         let current = self.sessions.get(&key).is_some_and(|s| s.generation == generation);
         match event {
             SessionEvent::Log(line) => {
-                if current
-                    && let Some(explanation) = freerdp::explain_log_line(&line)
-                {
-                    self.sessions.get_mut(&key).unwrap().explanation = Some(explanation);
+                if current {
+                    if let Some(explanation) = freerdp::explain_log_line(&line) {
+                        self.sessions.get_mut(&key).unwrap().explanation = Some(explanation);
+                    }
+                    self.session_bar.observe_log(&key, &line);
                 }
                 self.logs.push(&key, line.clone());
                 self.log_viewer.emit(LogViewerMsg::Append { key, line });
@@ -952,7 +967,7 @@ impl Component for App {
                             handle.stop();
                         }
                         session.handle = Some(handle);
-                        if !session.stopped && client == ClientKind::Sdl {
+                        if !session.stopped && matches!(client, ClientKind::Sdl | ClientKind::Native) {
                             let (is_file, is_remote_app, settings) = match &session.target {
                                 Target::Resource(r) => {
                                     (false, r.kind == ResourceKind::RemoteApp, self.config.settings_for(&r.key()))
@@ -962,12 +977,14 @@ impl Component for App {
                                 }
                             };
                             if !is_remote_app && settings.display.connection_bar != ConnectionBar::Off {
+                                let profile_hint = session_profile_hint(settings);
                                 self.session_bar.add(
                                     key,
                                     session.title.clone(),
                                     is_file,
                                     settings.display.connection_bar,
                                     settings.advanced.hotkeys.hint(),
+                                    profile_hint,
                                 );
                             }
                         }

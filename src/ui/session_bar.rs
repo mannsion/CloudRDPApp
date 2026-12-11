@@ -26,6 +26,10 @@ struct SessionEntry {
     is_file: bool,
     connected: bool,
     hotkey_hint: Option<&'static str>,
+    profile_hint: String,
+    resolution: Option<String>,
+    renderer: Option<String>,
+    transport: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -114,6 +118,7 @@ impl SessionBar {
         is_file: bool,
         mode: ConnectionBar,
         hotkey_hint: Option<&'static str>,
+        profile_hint: String,
     ) {
         if mode == ConnectionBar::Off || !layer_shell::is_supported() {
             return;
@@ -136,6 +141,10 @@ impl SessionBar {
                 existing.is_file = is_file;
                 existing.connected = false;
                 existing.hotkey_hint = hotkey_hint;
+                existing.profile_hint = profile_hint;
+                existing.resolution = None;
+                existing.renderer = None;
+                existing.transport = None;
             } else {
                 data.entries.push(SessionEntry {
                     key: key.clone(),
@@ -143,6 +152,10 @@ impl SessionBar {
                     is_file,
                     connected: false,
                     hotkey_hint,
+                    profile_hint,
+                    resolution: None,
+                    renderer: None,
+                    transport: None,
                 });
             }
             data.active_key = Some(key);
@@ -158,6 +171,43 @@ impl SessionBar {
             expand(ui, &self.data);
             ui.window.present();
             schedule_collapse(ui, &self.data, COLLAPSE_INITIAL_MS);
+        }
+    }
+
+    /// Observe a FreeRDP log line to populate live session telemetry in the bar tooltip.
+    pub fn observe_log(&mut self, key: &str, line: &str) {
+        let updated = {
+            let mut data = self.data.borrow_mut();
+            let Some(entry) = data.entries.iter_mut().find(|e| e.key == key) else {
+                return;
+            };
+            let mut changed = false;
+            if let Some(idx) = line.find("Update size to ") {
+                let size: String =
+                    line[idx + "Update size to ".len()..].chars().take_while(|c| c.is_ascii_digit() || *c == 'x').collect();
+                if size.contains('x') && entry.resolution.as_deref() != Some(size.as_str()) {
+                    entry.resolution = Some(size);
+                    changed = true;
+                }
+            }
+            if let Some(idx) = line.find("Created renderer: ") {
+                let renderer = line[idx + "Created renderer: ".len()..].trim().to_owned();
+                if !renderer.is_empty() && entry.renderer.as_deref() != Some(renderer.as_str()) {
+                    entry.renderer = Some(renderer);
+                    changed = true;
+                }
+            }
+            if (line.contains("rdpemt") || line.contains("TUNNELTYPE_UDP")) && entry.transport != Some("UDP Shortpath") {
+                entry.transport = Some("UDP Shortpath");
+                changed = true;
+            } else if line.contains("com.freerdp.core.gateway.wst") && entry.transport.is_none() {
+                entry.transport = Some("TCP WebSocket");
+                changed = true;
+            }
+            changed
+        };
+        if updated && let Some(ui) = &self.ui {
+            sync_ui(ui, &self.data);
         }
     }
 
@@ -516,13 +566,30 @@ fn sync_ui(ui: &BarUi, data: &Rc<RefCell<BarData>>) {
     }
 
     ui.title_label.set_label(&entry.title);
-    let tooltip = match entry.hotkey_hint {
-        Some(mod_name) => format!(
-            "{}\n{mod_name} + Enter: full screen · + M: minimize · + G: grab · + D: disconnect",
-            entry.title
-        ),
-        None => entry.title.clone(),
-    };
+    let mut details = Vec::new();
+    if !entry.profile_hint.is_empty() {
+        details.push(entry.profile_hint.as_str());
+    }
+    if let Some(res) = entry.resolution.as_deref() {
+        details.push(res);
+    }
+    if let Some(renderer) = entry.renderer.as_deref() {
+        details.push(renderer);
+    }
+    if let Some(transport) = entry.transport {
+        details.push(transport);
+    }
+    let mut tooltip = entry.title.clone();
+    if !details.is_empty() {
+        tooltip.push('\n');
+        tooltip.push_str(&details.join(" · "));
+    }
+    if let Some(mod_name) = entry.hotkey_hint {
+        tooltip.push('\n');
+        tooltip.push_str(&format!(
+            "{mod_name} + Enter: full screen · + M: minimize · + G: grab · + D: disconnect"
+        ));
+    }
     ui.title_label.set_tooltip_text(Some(&tooltip));
     ui.settings_button.set_tooltip_text(Some(if entry.is_file {
         "Default settings"

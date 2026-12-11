@@ -114,6 +114,11 @@ pub fn client_banner(clients: &Clients, kind: ClientKind) -> Option<String> {
         }
         Some(_) => return None,
     };
+    if kind == ClientKind::Native {
+        return Some(format!(
+            "{problem} Build it with scripts/install.sh (requires glslc) or switch Client back to SDL."
+        ));
+    }
     Some(format!("{problem} Install or update FreeRDP using your distribution's package manager."))
 }
 
@@ -244,12 +249,12 @@ mod tests {
     #[test]
     fn banner_only_for_unusable_clients() {
         let good = Client { kind: ClientKind::Sdl, path: "/usr/bin/sdl-freerdp3".into(), version: Some((3, 33, 1)) };
-        let clients = Clients { sdl: Some(good), x11: None };
+        let clients = Clients { sdl: Some(good), native: None, x11: None };
         assert_eq!(client_banner(&clients, ClientKind::Sdl), None);
         let missing = client_banner(&clients, ClientKind::X11).unwrap();
         assert!(missing.contains("xfreerdp3") && missing.contains("not installed") && missing.contains("package manager"));
         let old = Client { kind: ClientKind::Sdl, path: "/usr/bin/sdl-freerdp3".into(), version: Some((3, 10, 0)) };
-        let text = client_banner(&Clients { sdl: Some(old), x11: None }, ClientKind::Sdl).unwrap();
+        let text = client_banner(&Clients { sdl: Some(old), native: None, x11: None }, ClientKind::Sdl).unwrap();
         assert!(text.contains("3.10.0") && text.contains("3.32.0 or later"), "{text}");
     }
 

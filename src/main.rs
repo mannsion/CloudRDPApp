@@ -21,9 +21,37 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Some("--analyze-log") => return analyze_log(args.get(2).map(String::as_str)),
         _ => {}
     }
     cloudrdpapp::ui::run()
+}
+
+fn analyze_log(path_arg: Option<&str>) -> ExitCode {
+    use std::path::PathBuf;
+    let path = match path_arg {
+        Some(p) => PathBuf::from(p),
+        None => match cloudrdpapp::rdp::profile::latest_log_in(&cloudrdpapp::paths::logs_dir()) {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "cloudrdpapp: no non-empty session logs found in {}",
+                    cloudrdpapp::paths::logs_dir().display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("cloudrdpapp: could not read {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let profile = cloudrdpapp::rdp::profile::analyze(&text);
+    print!("{}", cloudrdpapp::rdp::profile::format_report(&path, &profile));
+    ExitCode::SUCCESS
 }
 
 fn register_url_handler() -> ExitCode {

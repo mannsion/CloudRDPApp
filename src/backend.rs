@@ -59,6 +59,7 @@ pub enum BackendError {
 fn client_name(kind: ClientKind) -> &'static str {
     match kind {
         ClientKind::Sdl => "The FreeRDP SDL client (sdl-freerdp3)",
+        ClientKind::Native => "CloudRDPApp's native Vulkan engine (cloudrdp-engine)",
         ClientKind::X11 => "The FreeRDP X11 client (xfreerdp3)",
     }
 }
@@ -72,14 +73,16 @@ fn min_version() -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Clients {
     pub sdl: Option<Client>,
+    pub native: Option<Client>,
     pub x11: Option<Client>,
 }
 
 impl Clients {
-    /// Look for both clients (blocking: runs `--version`).
+    /// Look for installed clients (blocking: runs `--version`).
     pub fn detect(sdl_path: &str, x11_path: &str) -> Self {
         Self {
             sdl: freerdp::detect(ClientKind::Sdl, sdl_path),
+            native: freerdp::detect(ClientKind::Native, ""),
             x11: freerdp::detect(ClientKind::X11, x11_path),
         }
     }
@@ -87,6 +90,7 @@ impl Clients {
     pub fn get(&self, kind: ClientKind) -> Option<&Client> {
         match kind {
             ClientKind::Sdl => self.sdl.as_ref(),
+            ClientKind::Native => self.native.as_ref(),
             ClientKind::X11 => self.x11.as_ref(),
         }
     }
@@ -805,7 +809,11 @@ mod tests {
         let err = backend.connect_rdp(RDP, "Desk", &settings, None, None, sink()).await.unwrap_err();
         assert!(matches!(err, BackendError::ClientMissing(ClientKind::Sdl)), "{err}");
 
-        let backend = self::backend(&root, Clients { sdl: Some(client(ClientKind::Sdl, Some((3, 5, 0)))), x11: None }).await;
+        let backend = self::backend(
+            &root,
+            Clients { sdl: Some(client(ClientKind::Sdl, Some((3, 5, 0)))), native: None, x11: None },
+        )
+        .await;
         let err = backend.connect_rdp(RDP, "Desk", &settings, None, None, sink()).await.unwrap_err();
         assert!(matches!(err, BackendError::ClientTooOld { .. }), "{err}");
         let _ = std::fs::remove_dir_all(&root);
@@ -841,7 +849,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spawn_failures_are_reported() {
         let root = test_dir();
-        let backend = backend(&root, Clients { sdl: Some(client(ClientKind::Sdl, Some((3, 33, 1)))), x11: None }).await;
+        let backend = backend(
+            &root,
+            Clients { sdl: Some(client(ClientKind::Sdl, Some((3, 33, 1)))), native: None, x11: None },
+        )
+        .await;
         let mut settings = ConnectionSettings::default();
         settings.advanced.hotkeys = crate::config::HotkeyModifier::Unmanaged;
         let err = backend.connect_rdp(RDP, "Desk", &settings, None, None, sink()).await.unwrap_err();

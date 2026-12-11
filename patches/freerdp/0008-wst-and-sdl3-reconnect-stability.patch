@@ -1,0 +1,707 @@
+diff --git a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+index f9c1aa8..c403bdf 100644
+--- a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+@@ -235,6 +235,8 @@ SSIZE_T sdl_retry_dialog(freerdp* instance, const char* what, size_t current,
+ 	WINPR_ASSERT(what);
+ 
+ 	auto sdl = get_context(instance->context);
++	if (sdl->isAborted() || freerdp_shall_disconnect_context(instance->context))
++		return -1;
+ 	auto settings = instance->context->settings;
+ 	const BOOL enabled = freerdp_settings_get_bool(settings, FreeRDP_AutoReconnectionEnabled);
+ 	const size_t delay = freerdp_settings_get_uint32(settings, FreeRDP_TcpConnectTimeout);
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 55393d8..2f8d3c0 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -127,19 +127,23 @@ void SdlContext::setMetadata()
+ 
+ int SdlContext::start()
+ {
++	_aborted = false;
++	_rdpThreadRunning = true;
+ 	_thread = std::thread(rdpThreadRun, this);
+ 	return 0;
+ }
+ 
+ int SdlContext::join()
+ {
++	_aborted = true;
+ 	/* We do not want to use freerdp_abort_connect_context here.
+ 	 * It would change the exit code and we do not want that. */
+ 	HANDLE event = freerdp_abort_event(context());
+ 	if (!SetEvent(event))
+ 		return -1;
+ 
+-	_thread.join();
++	if (_thread.joinable())
++		_thread.join();
+ 	return 0;
+ }
+ 
+@@ -155,7 +159,7 @@ void SdlContext::cleanup()
+ bool SdlContext::shallAbort(bool ignoreDialogs)
+ {
+ 	std::unique_lock lock(_critical);
+-	if (freerdp_shall_disconnect_context(context()))
++	if (_aborted || freerdp_shall_disconnect_context(context()))
+ 	{
+ 		if (ignoreDialogs)
+ 			return true;
+@@ -385,7 +389,12 @@ void SdlContext::postDisconnect(freerdp* instance)
+ 		return;
+ 
+ 	auto sdl = get_context(instance->context);
+-	sdl->setConnected(false);
++	{
++		std::unique_lock lock(sdl->_critical);
++		sdl->setConnected(false);
++		sdl->_primary.reset();
++		sdl->_pendingMotion = {};
++	}
+ 
+ 	gdi_free(instance);
+ }
+@@ -834,7 +843,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 	WINPR_ASSERT(instance);
+ 
+ 	int exit_code = sdl::error::SUCCESS;
+-	while (!freerdp_shall_disconnect_context(context()))
++	while (!_aborted.load() && !freerdp_shall_disconnect_context(context()))
+ 	{
+ 		HANDLE handles[MAXIMUM_WAIT_OBJECTS] = {};
+ 		/*
+@@ -865,10 +874,15 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 			break;
+ 		}
+ 
++		if (_aborted.load())
++			break;
++
+ 		if (!freerdp_check_event_handles(context()))
+ 		{
+-			if (client_auto_reconnect(instance))
++			if (!_aborted.load() && client_auto_reconnect(instance))
+ 			{
++				if (_aborted.load())
++					break;
+ 				// Retry was successful, discard dialog
+ 				getDialog().show(false);
+ 				continue;
+@@ -1080,17 +1094,17 @@ void SdlContext::updateMonitorDataFromOffsets()
+ 
+ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects)
+ {
++	std::unique_lock lock(_critical);
+ 	if (!isConnected())
+ 		return true;
+ 
+ 	auto gdi = context()->gdi;
+-	WINPR_ASSERT(gdi);
++	auto surface = _primary.get();
++	if (!gdi || !surface)
++		return true;
+ 
+ 	auto size = window.rect();
+ 
+-	std::unique_lock lock(_critical);
+-	auto surface = _primary.get();
+-
+ 	if (useLocalScale())
+ 	{
+ 		window.setOffsetX(0);
+@@ -2106,7 +2120,8 @@ bool SdlContext::redraw(bool suppress) const
+ 		return true;
+ 
+ 	auto gdi = context()->gdi;
+-	WINPR_ASSERT(gdi);
++	if (!gdi)
++		return true;
+ 	return gdi_send_suppress_output(gdi, suppress);
+ }
+ 
+@@ -2120,10 +2135,21 @@ bool SdlContext::isConnected() const
+ 	return _connected;
+ }
+ 
++bool SdlContext::isAborted() const
++{
++	return _aborted.load();
++}
++
++bool SdlContext::isRdpThreadRunning() const
++{
++	return _rdpThreadRunning.load();
++}
++
+ /* Stop requested by the user. Overwrite any earlier error with CONNECT_CANCELLED,
+  * otherwise an auto reconnect ignores the stop. */
+ bool SdlContext::abortConnect() const
+ {
++	_aborted.store(true);
+ 	freerdp_set_last_error(context(), FREERDP_ERROR_CONNECT_CANCELLED);
+ 	return freerdp_abort_connect_context(context());
+ }
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 604e077..5c677e1 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -64,6 +64,8 @@ class SdlContext
+ 
+ 	void setConnected(bool val);
+ 	[[nodiscard]] bool isConnected() const;
++	[[nodiscard]] bool isAborted() const;
++	[[nodiscard]] bool isRdpThreadRunning() const;
+ 	[[nodiscard]] bool abortConnect() const;
+ 	void cleanup();
+ 
+@@ -244,6 +246,7 @@ class SdlContext
+ 	} _lastRelease;
+ 	int _exitCode = -1;
+ 	std::atomic<bool> _rdpThreadRunning = false;
++	mutable std::atomic<bool> _aborted = false;
+ 	SDL_PixelFormat _sdlPixelFormat = SDL_PIXELFORMAT_UNKNOWN;
+ 
+ 	CriticalSection _critical;
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 67c5380..066b884 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -168,13 +168,16 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 		while (!sdl->shallAbort())
+ 		{
+ 			if (!sdl->flushPendingMouseMotion(false))
+-				throw ErrorMsg{ -1, SDL_EVENT_MOUSE_MOTION, "sdl->flushPendingMouseMotion" };
++				WLog_Print(sdl->getWLog(), WLOG_DEBUG,
++				           "sdl->flushPendingMouseMotion failed (connection lost or reconnecting)");
+ 
+ 			SDL_Event windowEvent = {};
+ 			while (!sdl->shallAbort() && SDL_WaitEventTimeout(nullptr, sdl->pendingMouseWaitMs()))
+ 			{
+ 				if (!sdl->flushPendingMouseMotion(false))
+-					throw ErrorMsg{ -1, SDL_EVENT_MOUSE_MOTION, "sdl->flushPendingMouseMotion" };
++					WLog_Print(
++					    sdl->getWLog(), WLOG_DEBUG,
++					    "sdl->flushPendingMouseMotion failed (connection lost or reconnecting)");
+ 
+ 				/* Only poll standard SDL events and SDL_EVENT_USERS meant to create
+ 				 * dialogs. do not process the dialog return value events here.
+@@ -199,8 +202,17 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 				if (sdl->shallAbort(true) && (windowEvent.type != SDL_EVENT_QUIT))
+ 					continue;
+ 
++				/* Do not abort the SDL/Wayland event loop when sending input or handling a
++				 * window/display event fails (for example during a network drop while
++				 * auto-reconnect is recovering): exiting sdl_run() while the RDP thread
++				 * reconnects would stop pumping Wayland events and freeze the window. */
+ 				if (!sdl->handleEvent(windowEvent))
+-					throw ErrorMsg{ -1, windowEvent.type, "sdl->handleEvent" };
++				{
++					WLog_Print(sdl->getWLog(), WLOG_WARN,
++					           "sdl->handleEvent failed for %s [0x%08" PRIx32 "] (SDL: %s)",
++					           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type,
++					           SDL_GetError());
++				}
+ 
+ 				switch (windowEvent.type)
+ 				{
+@@ -255,7 +267,8 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 							rectangles.insert(rectangles.end(), batch.begin(), batch.end());
+ 						}
+ 						if (!sdl->drawToWindows(rectangles))
+-							throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
++							WLog_Print(sdl->getWLog(), WLOG_WARN,
++							           "sdl->drawToWindows failed (SDL: %s)", SDL_GetError());
+ 					}
+ 					break;
+ 					case SDL_EVENT_USER_CREATE_WINDOWS:
+@@ -284,15 +297,18 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 					break;
+ 					case SDL_EVENT_USER_WINDOW_MINIMIZE:
+ 						if (!sdl->minimizeAllWindows())
+-							throw ErrorMsg{ -1, windowEvent.type, "sdl->minimizeAllWindows" };
++							WLog_Print(sdl->getWLog(), WLOG_WARN,
++							           "sdl->minimizeAllWindows failed (SDL: %s)", SDL_GetError());
+ 						break;
+ 					case SDL_EVENT_USER_POINTER_NULL:
+ 						if (!sdl->setCursor(SdlContext::CURSOR_NULL))
+-							throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
++							WLog_Print(sdl->getWLog(), WLOG_WARN,
++							           "sdl->setCursor(NULL) failed (SDL: %s)", SDL_GetError());
+ 						break;
+ 					case SDL_EVENT_USER_POINTER_DEFAULT:
+ 						if (!sdl->setCursor(SdlContext::CURSOR_DEFAULT))
+-							throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
++							WLog_Print(sdl->getWLog(), WLOG_WARN,
++							           "sdl->setCursor(DEFAULT) failed (SDL: %s)", SDL_GetError());
+ 						break;
+ 					case SDL_EVENT_USER_POINTER_POSITION:
+ 					{
+@@ -302,12 +318,14 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 						    static_cast<INT32>(reinterpret_cast<uintptr_t>(windowEvent.user.data2));
+ 						if (!sdl->moveMouseTo(
+ 						        { static_cast<float>(x) * 1.0f, static_cast<float>(y) * 1.0f }))
+-							throw ErrorMsg{ -1, windowEvent.type, "sdl->moveMouseTo" };
++							WLog_Print(sdl->getWLog(), WLOG_WARN,
++							           "sdl->moveMouseTo failed (SDL: %s)", SDL_GetError());
+ 					}
+ 					break;
+ 					case SDL_EVENT_USER_POINTER_SET:
+ 						if (!sdl->setCursor(static_cast<rdpPointer*>(windowEvent.user.data1)))
+-							throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
++							WLog_Print(sdl->getWLog(), WLOG_WARN,
++							           "sdl->setCursor(IMAGE) failed (SDL: %s)", SDL_GetError());
+ 						break;
+ 					case SDL_EVENT_USER_RAIL_MOVE:
+ 					{
+@@ -327,7 +345,8 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 						{
+ 							auto& input = sdl->getInputChannelContext();
+ 							if (!input.keyboard_focus_in() || !input.keyboard_focus_in())
+-								throw ErrorMsg{ -1, windowEvent.type, "input.keyboard_focus_in" };
++								WLog_Print(sdl->getWLog(), WLOG_WARN,
++								           "input.keyboard_focus_in failed during focus sync");
+ 						}
+ 					}
+ 					break;
+@@ -342,6 +361,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 	catch (ErrorMsg& msg)
+ 	{
+ 		WLog_Print(sdl->getWLog(), WLOG_ERROR, "[exception] %s", msg.what());
++		std::ignore = sdl->abortConnect();
+ 		rc = msg.rc();
+ 	}
+ 
+@@ -405,9 +425,13 @@ static void sdl_client_free([[maybe_unused]] freerdp* instance, rdpContext* cont
+ 
+ [[nodiscard]] static int sdl_client_stop(rdpContext* context)
+ {
+-	const int rc = freerdp_client_common_stop(context);
+ 	auto sdl = get_context(context);
+ 	WINPR_ASSERT(sdl);
++	/* If the RDP thread is still running after sdl_run() has exited, cancel any active
++	 * auto-reconnect unconditionally so sdl->join() cannot deadlock. */
++	if (sdl->isRdpThreadRunning())
++		std::ignore = sdl->abortConnect();
++	const int rc = freerdp_client_common_stop(context);
+ 	const int rc2 = sdl->join();
+ 	if (rc < 0)
+ 		return rc;
+diff --git a/client/common/client.c b/client/common/client.c
+index a2ea9fa..6c83165 100644
+--- a/client/common/client.c
++++ b/client/common/client.c
+@@ -1512,6 +1512,12 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 numRe
+ 			return FALSE;
+ 		numRetries++;
+ 
++		if (freerdp_shall_disconnect_context(instance->context))
++		{
++			WLog_WARN(TAG, "Autoreconnect aborted by user");
++			return FALSE;
++		}
++
+ 		if (freerdp_reconnect(instance))
+ 			return TRUE;
+ 
+@@ -1524,14 +1530,19 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 numRe
+ 			          freerdp_get_last_error_name(err));
+ 			return FALSE;
+ 		}
+-		if (err == FREERDP_ERROR_CONNECT_CANCELLED)
++		if (err == FREERDP_ERROR_CONNECT_CANCELLED ||
++		    freerdp_shall_disconnect_context(instance->context))
+ 		{
+ 			WLog_WARN(TAG, "Autoreconnect aborted by user");
+ 			return FALSE;
+ 		}
+ 
+ 		for (SSIZE_T x = 0; x < delay / 10; x++)
++		{
++			if (freerdp_shall_disconnect_context(instance->context))
++				return FALSE;
+ 			Sleep(10);
++		}
+ 	}
+ 
+ 	WLog_ERR(TAG, "Maximum reconnect retries exceeded");
+diff --git a/libfreerdp/core/gateway/websocket.c b/libfreerdp/core/gateway/websocket.c
+index 750d38f..6dbc93b 100644
+--- a/libfreerdp/core/gateway/websocket.c
++++ b/libfreerdp/core/gateway/websocket.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "websocket.h"
++#include <winpr/synch.h>
+ #include <freerdp/log.h>
+ #include "../tcp.h"
+ 
+@@ -31,11 +32,13 @@ struct s_websocket_context
+ 	uint32_t maskingKey;
+ 	BOOL masking;
+ 	BOOL closeSent;
++	BOOL failed;
+ 	BYTE opcode;
+ 	BYTE fragmentOriginalOpcode;
+ 	BYTE lengthAndMaskPosition;
+ 	WEBSOCKET_STATE state;
+ 	wStream* responseStreamBuffer;
++	CRITICAL_SECTION writeLock;
+ };
+ 
+ WINPR_ATTR_NODISCARD
+@@ -129,23 +132,31 @@ BOOL websocket_context_write_wstream(websocket_context* context, BIO* bio, wStre
+                                      WEBSOCKET_OPCODE opcode)
+ {
+ 	WINPR_ASSERT(context);
++	WINPR_ASSERT(bio);
++	WINPR_ASSERT(sPacket);
+ 
++	EnterCriticalSection(&context->writeLock);
+ 	if (context->closeSent)
++	{
++		LeaveCriticalSection(&context->writeLock);
+ 		return FALSE;
++	}
+ 
+ 	if (opcode == WebsocketCloseOpcode)
+ 		context->closeSent = TRUE;
+ 
+-	WINPR_ASSERT(bio);
+-	WINPR_ASSERT(sPacket);
+-
+ 	const size_t len = Stream_Length(sPacket);
+ 	uint32_t maskingKey = 0;
+ 	wStream* sWS = websocket_context_packet_new(len, opcode, &maskingKey);
+ 	if (!sWS)
++	{
++		LeaveCriticalSection(&context->writeLock);
+ 		return FALSE;
++	}
+ 
+-	return websocket_context_mask_and_send(bio, sWS, sPacket, maskingKey);
++	const BOOL rc = websocket_context_mask_and_send(bio, sWS, sPacket, maskingKey);
++	LeaveCriticalSection(&context->writeLock);
++	return rc;
+ }
+ 
+ int websocket_write_all(BIO* bio, const BYTE* data, size_t length)
+@@ -153,6 +164,7 @@ int websocket_write_all(BIO* bio, const BYTE* data, size_t length)
+ 	WINPR_ASSERT(bio);
+ 	WINPR_ASSERT(data);
+ 	size_t offset = 0;
++	unsigned retries = 0;
+ 
+ 	if (length > INT32_MAX)
+ 		return -1;
+@@ -164,20 +176,30 @@ int websocket_write_all(BIO* bio, const BYTE* data, size_t length)
+ 		int status = BIO_write(bio, &data[offset], (int)diff);
+ 
+ 		if (status > 0)
++		{
+ 			offset += (size_t)status;
++			retries = 0;
++		}
+ 		else
+ 		{
+ 			if (!BIO_should_retry(bio))
+ 				return -1;
+ 
+-			if (BIO_write_blocked(bio))
++			if (++retries > 50)
++				return -1;
++
++			if (BIO_write_blocked(bio) || BIO_should_write(bio))
+ 			{
+ 				const long rstatus = BIO_wait_write(bio, 100);
+ 				if (rstatus < 0)
+ 					return -1;
+ 			}
+-			else if (BIO_read_blocked(bio))
+-				return -2; /* Abort write, there is data that must be read */
++			else if (BIO_should_read(bio))
++			{
++				const long rstatus = BIO_wait_read(bio, 100);
++				if (rstatus < 0)
++					return -1;
++			}
+ 			else
+ 				USleep(100);
+ 		}
+@@ -268,6 +290,7 @@ static int websocket_read_wstream(BIO* bio, websocket_context* encodingContext)
+ 		WLog_WARN(TAG,
+ 		          "wStream::capacity [%" PRIuz "] != encodingContext::paylaodLangth [%" PRIuz "]",
+ 		          Stream_GetRemainingCapacity(s), encodingContext->payloadLength);
++		encodingContext->failed = TRUE;
+ 		return -1;
+ 	}
+ 
+@@ -277,7 +300,10 @@ static int websocket_read_wstream(BIO* bio, websocket_context* encodingContext)
+ 		return status;
+ 
+ 	if (!Stream_SafeSeek(s, (size_t)status))
++	{
++		encodingContext->failed = TRUE;
+ 		return -1;
++	}
+ 
+ 	return status;
+ }
+@@ -286,6 +312,7 @@ WINPR_ATTR_NODISCARD
+ static BOOL websocket_reply_close(BIO* bio, websocket_context* context, wStream* s)
+ {
+ 	WINPR_ASSERT(bio);
++	WINPR_ASSERT(s);
+ 
+ 	return websocket_context_write_wstream(context, bio, s, WebsocketCloseOpcode);
+ }
+@@ -296,10 +323,9 @@ static BOOL websocket_reply_pong(BIO* bio, websocket_context* context, wStream*
+ 	WINPR_ASSERT(bio);
+ 	WINPR_ASSERT(s);
+ 
+-	if (Stream_GetPosition(s) != 0)
+-		return websocket_context_write_wstream(context, bio, s, WebsocketPongOpcode);
+-
+-	return websocket_reply_close(bio, context, s);
++	/* RFC 6455 section 5.5.2/5.5.3: a Ping frame may have an empty payload and must still
++	 * be answered with a Pong frame rather than closing the WebSocket. */
++	return websocket_context_write_wstream(context, bio, s, WebsocketPongOpcode);
+ }
+ 
+ WINPR_ATTR_NODISCARD
+@@ -334,11 +360,18 @@ static int websocket_handle_payload(BIO* bio, BYTE* pBuffer, size_t size,
+ 
+ 			if (encodingContext->payloadLength == 0)
+ 			{
++				Stream_SealLength(encodingContext->responseStreamBuffer);
+ 				if (!websocket_reply_pong(bio, encodingContext,
+ 				                          encodingContext->responseStreamBuffer))
++				{
++					encodingContext->failed = TRUE;
+ 					return -1;
++				}
+ 				if (!Stream_Reset(encodingContext->responseStreamBuffer))
++				{
++					encodingContext->failed = TRUE;
+ 					return -1;
++				}
+ 			}
+ 		}
+ 		break;
+@@ -348,8 +381,12 @@ static int websocket_handle_payload(BIO* bio, BYTE* pBuffer, size_t size,
+ 			if (status < 0)
+ 				return status;
+ 			/* We don´t care about pong response data, discard. */
+-			if (!Stream_Reset(encodingContext->responseStreamBuffer))
++			if (encodingContext->payloadLength == 0 &&
++			    !Stream_Reset(encodingContext->responseStreamBuffer))
++			{
++				encodingContext->failed = TRUE;
+ 				return -1;
++			}
+ 		}
+ 		break;
+ 		case WebsocketCloseOpcode:
+@@ -360,12 +397,16 @@ static int websocket_handle_payload(BIO* bio, BYTE* pBuffer, size_t size,
+ 
+ 			if (encodingContext->payloadLength == 0)
+ 			{
+-				if (!websocket_reply_close(bio, encodingContext,
+-				                           encodingContext->responseStreamBuffer))
+-					return -1;
++				Stream_SealLength(encodingContext->responseStreamBuffer);
++				if (!websocket_reply_close(bio, encodingContext,
++				                           encodingContext->responseStreamBuffer))
++					WLog_DBG(TAG, "websocket_reply_close failed while closing");
++				EnterCriticalSection(&encodingContext->writeLock);
+ 				encodingContext->closeSent = TRUE;
+-				if (!Stream_Reset(encodingContext->responseStreamBuffer))
+-					return -1;
++				LeaveCriticalSection(&encodingContext->writeLock);
++				if (!Stream_Reset(encodingContext->responseStreamBuffer))
++					encodingContext->failed = TRUE;
++				return -1;
+ 			}
+ 		}
+ 		break;
+@@ -375,8 +414,12 @@ static int websocket_handle_payload(BIO* bio, BYTE* pBuffer, size_t size,
+ 			status = websocket_read_wstream(bio, encodingContext);
+ 			if (status < 0)
+ 				return status;
+-			if (!Stream_Reset(encodingContext->responseStreamBuffer))
++			if (encodingContext->payloadLength == 0 &&
++			    !Stream_Reset(encodingContext->responseStreamBuffer))
++			{
++				encodingContext->failed = TRUE;
+ 				return -1;
++			}
+ 			break;
+ 	}
+ 	/* return how many bytes have been written to pBuffer.
+@@ -393,6 +436,9 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
+ 	WINPR_ASSERT(pBuffer);
+ 	WINPR_ASSERT(encodingContext);
+ 
++	if (websocket_context_is_closed(encodingContext))
++		return -1;
++
+ 	while (TRUE)
+ 	{
+ 		switch (encodingContext->state)
+@@ -455,7 +501,10 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
+ 						            ? WINPR_ASSERTING_INT_CAST(int, effectiveDataLen)
+ 						            : status);
+ 					if (status > UINT8_MAX)
++					{
++						encodingContext->failed = TRUE;
+ 						return -1;
++					}
+ 					encodingContext->payloadLength =
+ 					    (encodingContext->payloadLength) << 8 | buffer[0];
+ 					encodingContext->lengthAndMaskPosition +=
+@@ -465,6 +514,7 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
+ 				{
+ 					WLog_ERR(TAG, "received excessive payload size %" PRIuz ", aborting",
+ 					         encodingContext->payloadLength);
++					encodingContext->failed = TRUE;
+ 					return -1;
+ 				}
+ 				encodingContext->state =
+@@ -475,6 +525,7 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
+ 			{
+ 				WLog_WARN(
+ 				    TAG, "Websocket Server sends data with masking key. This is against RFC 6455.");
++				encodingContext->failed = TRUE;
+ 				return -1;
+ 			}
+ 			case WebSocketStatePayload:
+@@ -503,7 +554,13 @@ websocket_context* websocket_context_new(void)
+ {
+ 	websocket_context* context = calloc(1, sizeof(websocket_context));
+ 	if (!context)
+-		goto fail;
++		return nullptr;
++
++	if (!InitializeCriticalSectionAndSpinCount(&context->writeLock, 4000))
++	{
++		free(context);
++		return nullptr;
++	}
+ 
+ 	context->responseStreamBuffer = Stream_New(nullptr, 1024);
+ 	if (!context->responseStreamBuffer)
+@@ -524,6 +581,7 @@ void websocket_context_free(websocket_context* context)
+ 		return;
+ 
+ 	Stream_Free(context->responseStreamBuffer, TRUE);
++	DeleteCriticalSection(&context->writeLock);
+ 	free(context);
+ }
+ 
+@@ -531,6 +589,24 @@ BOOL websocket_context_reset(websocket_context* context)
+ {
+ 	WINPR_ASSERT(context);
+ 
++	EnterCriticalSection(&context->writeLock);
++	context->closeSent = FALSE;
++	context->failed = FALSE;
++	context->payloadLength = 0;
++	context->maskingKey = 0;
++	context->masking = FALSE;
++	context->opcode = 0;
++	context->fragmentOriginalOpcode = 0;
++	context->lengthAndMaskPosition = 0;
+ 	context->state = WebsocketStateOpcodeAndFin;
++	LeaveCriticalSection(&context->writeLock);
+ 	return Stream_Reset(context->responseStreamBuffer);
+ }
++
++BOOL websocket_context_is_closed(const websocket_context* context)
++{
++	if (!context)
++		return TRUE;
++
++	return context->closeSent || context->failed;
++}
+diff --git a/libfreerdp/core/gateway/websocket.h b/libfreerdp/core/gateway/websocket.h
+index d445dad..94b3909 100644
+--- a/libfreerdp/core/gateway/websocket.h
++++ b/libfreerdp/core/gateway/websocket.h
+@@ -61,6 +61,9 @@ FREERDP_LOCAL websocket_context* websocket_context_new(void);
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL websocket_context_reset(websocket_context* context);
+ 
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL BOOL websocket_context_is_closed(const websocket_context* context);
++
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL websocket_context_write_wstream(websocket_context* context, BIO* bio,
+                                                    wStream* sPacket, WEBSOCKET_OPCODE opcode);
+diff --git a/libfreerdp/core/gateway/wst.c b/libfreerdp/core/gateway/wst.c
+index 88777f9..2aaabe5 100644
+--- a/libfreerdp/core/gateway/wst.c
++++ b/libfreerdp/core/gateway/wst.c
+@@ -634,7 +634,7 @@ static int wst_bio_write(BIO* bio, const char* buf, int num)
+ 
+ 	if (status < 0)
+ 	{
+-		BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
++		BIO_clear_retry_flags(bio);
+ 		return -1;
+ 	}
+ 	else if (status < num)
+@@ -652,7 +652,6 @@ static int wst_bio_write(BIO* bio, const char* buf, int num)
+ 
+ static int wst_bio_read(BIO* bio, char* buf, int size)
+ {
+-	int status = 0;
+ 	WINPR_ASSERT(bio);
+ 	WINPR_ASSERT(buf);
+ 	WINPR_ASSERT(size >= 0);
+@@ -660,34 +659,24 @@ static int wst_bio_read(BIO* bio, char* buf, int size)
+ 	rdpWst* wst = (rdpWst*)BIO_get_data(bio);
+ 	WINPR_ASSERT(wst);
+ 
+-	while (status <= 0)
++	BIO_clear_retry_flags(bio);
++	const int status =
++	    websocket_context_read(wst->wscontext, wst->tls->bio, (BYTE*)buf, (size_t)size);
++	if (status > 0)
+ 	{
+-		status = websocket_context_read(wst->wscontext, wst->tls->bio, (BYTE*)buf, (size_t)size);
+-		if (status <= 0)
+-		{
+-			if (!BIO_should_retry(wst->tls->bio))
+-				return -1;
+-			return 0;
+-		}
++		BIO_set_flags(bio, BIO_FLAGS_READ);
++		return status;
+ 	}
+ 
+-	if (status < 0)
++	if (websocket_context_is_closed(wst->wscontext) || !BIO_should_retry(wst->tls->bio))
+ 	{
+ 		BIO_clear_retry_flags(bio);
+ 		return -1;
+ 	}
+-	else if (status == 0)
+-	{
+-		BIO_set_retry_read(bio);
+-		WSASetLastError(WSAEWOULDBLOCK);
+-		return -1;
+-	}
+-	else
+-	{
+-		BIO_set_flags(bio, BIO_FLAGS_READ);
+-	}
+ 
+-	return status;
++	BIO_set_retry_read(bio);
++	WSASetLastError(WSAEWOULDBLOCK);
++	return -1;
+ }
+ 
+ static int wst_bio_puts(BIO* bio, const char* str)

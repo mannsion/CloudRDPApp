@@ -1,0 +1,25 @@
+[package]
+name = "cloudrdp-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Native Linux Wayland + Vulkan Video RDP engine for CloudRDPApp"
+license = "MIT"
+rust-version = "1.95"
+
+[[bin]]
+name = "cloudrdp-engine"
+path = "src/main.rs"
+
+[dependencies]
+ash = "0.38"
+libc = "0.2"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"

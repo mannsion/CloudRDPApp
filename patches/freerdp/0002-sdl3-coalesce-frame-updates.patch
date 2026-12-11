@@ -1,0 +1,28 @@
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index f3eb055..9253425 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -237,13 +237,18 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 					break;
+ 					case SDL_EVENT_USER_UPDATE:
+ 					{
++						/* Coalesce all queued dirty-rect batches into a single upload & present
++						 * so back-to-back updates do not pile up behind VSync waits. */
+ 						std::vector<SDL_Rect> rectangles;
+-						do
++						while (true)
+ 						{
+-							rectangles = sdl->pop();
+-							if (!sdl->drawToWindows(rectangles))
+-								throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
+-						} while (!rectangles.empty());
++							auto batch = sdl->pop();
++							if (batch.empty())
++								break;
++							rectangles.insert(rectangles.end(), batch.begin(), batch.end());
++						}
++						if (!sdl->drawToWindows(rectangles))
++							throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
+ 					}
+ 					break;
+ 					case SDL_EVENT_USER_CREATE_WINDOWS:

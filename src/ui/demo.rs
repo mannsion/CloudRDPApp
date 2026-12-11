@@ -89,6 +89,7 @@ impl Demo {
         };
         Clients {
             sdl: Some(Client { kind: ClientKind::Sdl, path: "/usr/bin/sdl-freerdp3".into(), version }),
+            native: Some(Client { kind: ClientKind::Native, path: "/usr/bin/cloudrdp-engine".into(), version }),
             x11: Some(Client { kind: ClientKind::X11, path: "/usr/bin/xfreerdp3".into(), version }),
         }
     }

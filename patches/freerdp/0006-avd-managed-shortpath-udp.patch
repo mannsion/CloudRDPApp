@@ -1,0 +1,160 @@
+diff --git a/libfreerdp/core/multitransport.c b/libfreerdp/core/multitransport.c
+index c898746..a424f73 100644
+--- a/libfreerdp/core/multitransport.c
++++ b/libfreerdp/core/multitransport.c
+@@ -17,8 +17,11 @@
+  * limitations under the License.
+  */
+ 
++#include <stdlib.h>
++
+ #include <winpr/assert.h>
+ #include <winpr/collections.h>
++#include <winpr/crt.h>
+ #include <winpr/synch.h>
+ #include <winpr/winsock.h>
+ #include <freerdp/config.h>
+@@ -336,10 +339,32 @@ fail:
+ 	(void)SetEvent(multi->event);
+ }
+ 
+-/* The UDP listener sits on the same address and port as the TCP one. */
++/* Default UDP port for AVD RDP Shortpath for managed networks. */
++#define AVD_SHORTPATH_DEFAULT_UDP_PORT 3390
++
++static UINT32 multitransport_avd_shortpath_port(void)
++{
++	const char* env = getenv("FREERDP_AVD_SHORTPATH");
++	if (!env || (env[0] == '\0'))
++		return 0;
++	if ((_stricmp(env, "0") == 0) || (_stricmp(env, "off") == 0) || (_stricmp(env, "false") == 0))
++		return 0;
++	if ((_stricmp(env, "1") == 0) || (_stricmp(env, "on") == 0) || (_stricmp(env, "true") == 0) ||
++	    (_stricmp(env, "managed") == 0) || (_stricmp(env, "auto") == 0))
++		return AVD_SHORTPATH_DEFAULT_UDP_PORT;
++
++	char* end = nullptr;
++	const unsigned long parsed = strtoul(env, &end, 10);
++	if (!end || (*end != '\0') || (parsed == 0) || (parsed > 65535))
++		return 0;
++	return (UINT32)parsed;
++}
++
++/* The UDP listener sits on the same address and port as the TCP one (or the
++ * configured AVD Shortpath UDP port for managed-network direct UDP). */
+ WINPR_ATTR_NODISCARD
+-static BOOL multitransport_resolve_server(const rdpSettings* settings,
+-                                          struct sockaddr_storage* address, size_t* length)
++static BOOL multitransport_resolve_server_port(const rdpSettings* settings, UINT32 portNum,
++                                               struct sockaddr_storage* address, size_t* length)
+ {
+ 	WINPR_ASSERT(settings);
+ 	WINPR_ASSERT(address);
+@@ -350,8 +375,7 @@ static BOOL multitransport_resolve_server(const rdpSettings* settings,
+ 		return FALSE;
+ 
+ 	char port[16] = WINPR_C_ARRAY_INIT;
+-	(void)_snprintf(port, sizeof(port), "%" PRIu32,
+-	                freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
++	(void)_snprintf(port, sizeof(port), "%" PRIu32, portNum);
+ 
+ 	struct addrinfo hints = WINPR_C_ARRAY_INIT;
+ 	hints.ai_family = AF_UNSPEC;
+@@ -371,6 +395,14 @@ static BOOL multitransport_resolve_server(const rdpSettings* settings,
+ 	return rc;
+ }
+ 
++WINPR_ATTR_NODISCARD
++static BOOL multitransport_resolve_server(const rdpSettings* settings,
++                                          struct sockaddr_storage* address, size_t* length)
++{
++	return multitransport_resolve_server_port(
++	    settings, freerdp_settings_get_uint32(settings, FreeRDP_ServerPort), address, length);
++}
++
+ WINPR_ATTR_NODISCARD
+ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT32 reqId,
+                                                  UINT16 reqProto, const BYTE* cookie)
+@@ -430,10 +462,16 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
+ 	/* The transport says whether the gateway is used: with /gateway:usage-method:detect the
+ 	 * connection can go to the server directly while FreeRDP_GatewayEnabled stays set. */
+ 	const TRANSPORT_LAYER layer = transport_get_layer(rdp->transport);
+-	if ((layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS))
++	const BOOL viaGateway = (layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS);
++	UINT32 shortpathPort = 0;
++	if (viaGateway)
+ 	{
+-		WLog_INFO(TAG, "declining UDP, the main connection goes through a gateway");
+-		return multitransport_decline(multi, reqId);
++		shortpathPort = multitransport_avd_shortpath_port();
++		if (shortpathPort == 0)
++		{
++			WLog_INFO(TAG, "declining UDP, the main connection goes through a gateway");
++			return multitransport_decline(multi, reqId);
++		}
+ 	}
+ 	if (freerdp_settings_get_uint32(settings, FreeRDP_ProxyType) != PROXY_TYPE_NONE)
+ 	{
+@@ -444,8 +482,22 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
+ 
+ 	struct sockaddr_storage address = WINPR_C_ARRAY_INIT;
+ 	size_t addressLength = 0;
+-	if (!transport_get_peer_address(rdp->transport, &address, &addressLength) &&
+-	    !multitransport_resolve_server(settings, &address, &addressLength))
++	if (viaGateway)
++	{
++		const char* host = freerdp_settings_get_string(settings, FreeRDP_ServerHostname);
++		if (!multitransport_resolve_server_port(settings, shortpathPort, &address, &addressLength))
++		{
++			WLog_INFO(TAG,
++			          "AVD Managed Shortpath: cannot resolve %s:%" PRIu32
++			          ", declining UDP and staying on TCP gateway",
++			          host ? host : "<null>", shortpathPort);
++			return multitransport_decline(multi, reqId);
++		}
++		WLog_INFO(TAG, "AVD Managed Shortpath: probing direct UDP tunnel to %s:%" PRIu32,
++		          host ? host : "<null>", shortpathPort);
++	}
++	else if (!transport_get_peer_address(rdp->transport, &address, &addressLength) &&
++	         !multitransport_resolve_server(settings, &address, &addressLength))
+ 	{
+ 		WLog_INFO(TAG, "declining UDP, the server address is unknown");
+ 		return multitransport_decline(multi, reqId);
+diff --git a/libfreerdp/core/rdpemt.c b/libfreerdp/core/rdpemt.c
+index 1be60d8..297184c 100644
+--- a/libfreerdp/core/rdpemt.c
++++ b/libfreerdp/core/rdpemt.c
+@@ -17,6 +17,7 @@
+ 
+ #include <freerdp/config.h>
+ 
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include <winpr/assert.h>
+@@ -60,6 +61,16 @@
+ 
+ /* Time allowed from the first SYN until the server accepts the tunnel. */
+ #define RDPEMT_SETUP_TIMEOUT_MS 20000
++#define RDPEMT_SHORTPATH_TIMEOUT_MS 4000
++
++static UINT64 rdpemt_setup_timeout_ms(void)
++{
++	const char* env = getenv("FREERDP_AVD_SHORTPATH");
++	if (env && (env[0] != '\0') && (_stricmp(env, "0") != 0) && (_stricmp(env, "off") != 0) &&
++	    (_stricmp(env, "false") != 0))
++		return RDPEMT_SHORTPATH_TIMEOUT_MS;
++	return RDPEMT_SETUP_TIMEOUT_MS;
++}
+ 
+ /* TLS record header: type, version, length */
+ #define TLS_RECORD_HEADER_LENGTH 5
+@@ -653,7 +664,7 @@ static BOOL emt_poll(rdpEmt* emt)
+ 		}
+ 	}
+ 
+-	if (!emt->ready && (GetTickCount64() - emt->started > RDPEMT_SETUP_TIMEOUT_MS))
++	if (!emt->ready && (GetTickCount64() - emt->started > rdpemt_setup_timeout_ms()))
+ 	{
+ 		emt_fail(emt, "timed out");
+ 		return FALSE;

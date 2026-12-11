@@ -40,7 +40,7 @@ pub fn run() -> ExitCode {
     }
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: cloudrdpapp [--demo] [--version]\n\n  --demo                    run with a fake account and feed (no network, no keyring)\n  --version                 print the version and exit\n  --auth-callback URL       hand a browser sign-in response (ms-appx-web:) to the running app\n  --register-url-handler    make this program the ms-appx-web: handler for the current user\n  --unregister-url-handler  remove that registration\n\nEnvironment: CLOUDRDPAPP_LOG=debug for diagnostics on standard error."
+            "Usage: cloudrdpapp [--demo] [--analyze-log [FILE]] [--version]\n\n  --demo                    run with a fake account and feed (no network, no keyring)\n  --analyze-log [FILE]      summarize codec, renderer, frame pacing, and DVC telemetry from a session log\n  --version                 print the version and exit\n  --auth-callback URL       hand a browser sign-in response (ms-appx-web:) to the running app\n  --register-url-handler    make this program the ms-appx-web: handler for the current user\n  --unregister-url-handler  remove that registration\n\nEnvironment: CLOUDRDPAPP_LOG=debug for diagnostics on standard error."
         );
         return ExitCode::SUCCESS;
     }

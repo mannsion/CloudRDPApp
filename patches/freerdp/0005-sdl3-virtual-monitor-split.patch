@@ -1,0 +1,274 @@
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 0c55ecb..e28e497 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -414,13 +414,15 @@ bool SdlContext::createWindows()
+ 
+ 	ScopeGuard guard1([&]() { _windowsCreatedEvent.set(); });
+ 
+-	UINT32 windowCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
++	const UINT32 monitorCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
++	const bool useMultimon = freerdp_settings_get_bool(settings, FreeRDP_UseMultimon);
++	const UINT32 windowCount = useMultimon ? monitorCount : std::min<UINT32>(monitorCount, 1);
+ 
+ 	/* The monitor definitions are sorted (primary first), so they need not be in the same
+ 	 * order as the monitor IDs. Match them by display, fall back to the index. */
+ 	auto monitorFor = [&](UINT32 index, int64_t id)
+ 	{
+-		for (UINT32 y = 0; y < windowCount; y++)
++		for (UINT32 y = 0; y < monitorCount; y++)
+ 		{
+ 			auto cur = static_cast<rdpMonitor*>(
+ 			    freerdp_settings_get_pointer_array_writable(settings, FreeRDP_MonitorDefArray, y));
+@@ -433,16 +435,19 @@ bool SdlContext::createWindows()
+ 
+ 	Sint32 originX = 0;
+ 	Sint32 originY = 0;
+-	for (UINT32 x = 0; x < windowCount; x++)
++	Sint32 maxRight = 0;
++	Sint32 maxBottom = 0;
++	for (UINT32 y = 0; y < monitorCount; y++)
+ 	{
+-		auto id = monitorId(x);
+-		if (id < 0)
+-			return false;
+-
+-		auto monitor = monitorFor(x, id);
+-
+-		originX = std::min<Sint32>(monitor->x, originX);
+-		originY = std::min<Sint32>(monitor->y, originY);
++		auto cur = static_cast<const rdpMonitor*>(
++		    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, y));
++		if (cur)
++		{
++			originX = std::min<Sint32>(cur->x, originX);
++			originY = std::min<Sint32>(cur->y, originY);
++			maxRight = std::max<Sint32>(cur->x + cur->width, maxRight);
++			maxBottom = std::max<Sint32>(cur->y + cur->height, maxBottom);
++		}
+ 	}
+ 
+ 	for (UINT32 x = 0; x < windowCount; x++)
+@@ -455,6 +460,11 @@ bool SdlContext::createWindows()
+ 
+ 		Uint32 w = WINPR_ASSERTING_INT_CAST(Uint32, monitor->width);
+ 		Uint32 h = WINPR_ASSERTING_INT_CAST(Uint32, monitor->height);
++		if (!useMultimon && (monitorCount > 1) && (maxRight > originX) && (maxBottom > originY))
++		{
++			w = WINPR_ASSERTING_INT_CAST(Uint32, maxRight - originX);
++			h = WINPR_ASSERTING_INT_CAST(Uint32, maxBottom - originY);
++		}
+ 		if (!(freerdp_settings_get_bool(settings, FreeRDP_UseMultimon) ||
+ 		      freerdp_settings_get_bool(settings, FreeRDP_Fullscreen)))
+ 		{
+@@ -553,6 +563,9 @@ static std::vector<rdpMonitor> sdl_web_monitors(const rdpMonitor& canvas)
+ 
+ bool SdlContext::updateWindowList()
+ {
++	if (_windows.empty())
++		return true;
++
+ 	std::vector<rdpMonitor> list;
+ 	list.reserve(_windows.size());
+ 	for (const auto& win : _windows)
+@@ -566,6 +579,15 @@ bool SdlContext::updateWindowList()
+ 			list = std::move(split);
+ 	}
+ #endif
++	if ((list.size() == 1) && (list.at(0).width > 0) && (list.at(0).height > 0) &&
++	    !freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon) &&
++	    !freerdp_settings_get_bool(context()->settings, FreeRDP_SpanMonitors) &&
++	    !freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode))
++	{
++		auto split = sdl_split_virtual_monitors(list.at(0));
++		if (!split.empty())
++			list = std::move(split);
++	}
+ 
+ 	// /monitors: subset may exclude the SDL primary. The library requires
+ 	// the array to mark one monitor as primary, so promote the first when
+diff --git a/client/SDL/SDL3/sdl_disp.cpp b/client/SDL/SDL3/sdl_disp.cpp
+index bb7524e..40465c5 100644
+--- a/client/SDL/SDL3/sdl_disp.cpp
++++ b/client/SDL/SDL3/sdl_disp.cpp
+@@ -125,6 +125,9 @@ void sdlDispContext::OnActivated(void* context, const ActivatedEventArgs* e)
+ 	if (!sdlDisp->_activated)
+ 		return;
+ 
++	if (!sdl->updateWindowList())
++		return;
++
+ 	/* The desktop size agreed on at connect time is capped by the protocol (4096x2048,
+ 	 * MS-RDPBCGR 2.2.1.3.2), so a larger window starts out with a smaller session. Only the
+ 	 * display control channel can raise it, and in fullscreen nothing else triggers a layout:
+@@ -134,16 +137,9 @@ void sdlDispContext::OnActivated(void* context, const ActivatedEventArgs* e)
+ 		if (!sdlDisp->setWindowResizeable())
+ 			return;
+ 
+-		/* The connect only carries a single monitor, so a canvas the page splits into several
+-		 * (sdl_monitors_emscripten.js) needs a layout at once: its size may never change. Ask
+-		 * the page again, a reconnect starts from the settings of the command line. */
+-#if defined(__EMSCRIPTEN__)
+-		if (!sdl->updateWindowList())
+-			return;
++		/* A single window split into several virtual monitors needs a layout at once: its
++		 * size may never change. */
+ 		const bool split = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) > 1;
+-#else
+-		const bool split = false;
+-#endif
+ 		if (e->firstActivation && !split)
+ 			return;
+ 	}
+@@ -465,6 +461,7 @@ UINT sdlDispContext::DisplayControlCaps(UINT32 maxNumMonitors, UINT32 maxMonitor
+ 	{
+ 		/* Window events have long passed by the time the channel comes up, and a fullscreen
+ 		 * window produces no further ones, so let the timer send the layout. */
++		std::ignore = _sdl->updateWindowList();
+ 		std::ignore = addTimer();
+ 		return CHANNEL_RC_OK;
+ 	}
+@@ -472,6 +469,7 @@ UINT sdlDispContext::DisplayControlCaps(UINT32 maxNumMonitors, UINT32 maxMonitor
+ 	WLog_DBG(TAG, "DisplayControlCapsPdu: setting the window as resizable");
+ 	if (!setWindowResizeable())
+ 		return CHANNEL_RC_NO_MEMORY;
++	std::ignore = _sdl->updateWindowList();
+ 	std::ignore = addTimer();
+ 	return CHANNEL_RC_OK;
+ }
+diff --git a/client/SDL/SDL3/sdl_monitor.cpp b/client/SDL/SDL3/sdl_monitor.cpp
+index b5fcf54..b02c731 100644
+--- a/client/SDL/SDL3/sdl_monitor.cpp
++++ b/client/SDL/SDL3/sdl_monitor.cpp
+@@ -120,6 +120,71 @@ int sdl_list_monitors(SdlContext* sdl)
+ 	return TRUE;
+ }
+ 
++std::vector<rdpMonitor> sdl_split_virtual_monitors(const rdpMonitor& canvas)
++{
++	const char* env = getenv("FREERDP_SDL_SPLIT_MONITORS");
++	if (!env || (env[0] == '\0'))
++		return {};
++
++	int32_t count = 0;
++	if (_stricmp(env, "auto") == 0)
++	{
++		if (canvas.width <= 4096)
++			return {};
++		count = (canvas.width + 4095) / 4096;
++	}
++	else if ((_stricmp(env, "off") == 0) || (_stricmp(env, "false") == 0) ||
++	         (strcmp(env, "0") == 0) || (strcmp(env, "1") == 0))
++	{
++		return {};
++	}
++	else
++	{
++		char* end = nullptr;
++		const long parsed = strtol(env, &end, 10);
++		if (!end || (*end != '\0') || (parsed < 2) || (parsed > 16))
++			return {};
++		count = static_cast<int32_t>(parsed);
++	}
++
++	count = std::clamp<int32_t>(count, 2, 16);
++	const int32_t evenWidth = canvas.width & ~1;
++	if ((canvas.height < 200) || (evenWidth < (count * 200)))
++		return {};
++
++	const int32_t pairs = evenWidth / 2;
++	const int32_t basePairs = pairs / count;
++	const int32_t remPairs = pairs % count;
++
++	std::vector<rdpMonitor> list;
++	list.reserve(static_cast<size_t>(count));
++	int32_t curX = canvas.x;
++	for (int32_t i = 0; i < count; i++)
++	{
++		const int32_t w = (basePairs + ((i < remPairs) ? 1 : 0)) * 2;
++		rdpMonitor m = canvas;
++		m.x = curX;
++		m.y = canvas.y;
++		m.width = w;
++		m.height = canvas.height;
++		m.is_primary = (i == 0);
++		if ((canvas.width > 0) && (canvas.attributes.physicalWidth > 0))
++		{
++			m.attributes.physicalWidth = static_cast<UINT32>(
++			    static_cast<uint64_t>(canvas.attributes.physicalWidth) * static_cast<uint32_t>(w) /
++			    static_cast<uint32_t>(canvas.width));
++		}
++		list.push_back(m);
++		curX += w;
++	}
++
++	WLog_INFO(TAG,
++	          "Virtual ultrawide split: splitting %" PRId32 "x%" PRId32 " display into %" PRId32
++	          " virtual monitors",
++	          canvas.width, canvas.height, count);
++	return list;
++}
++
+ [[nodiscard]] static BOOL sdl_apply_max_size(SdlContext* sdl, UINT32* pMaxWidth, UINT32* pMaxHeight)
+ {
+ 	WINPR_ASSERT(sdl);
+@@ -129,6 +194,13 @@ int sdl_list_monitors(SdlContext* sdl)
+ 	auto settings = sdl->context()->settings;
+ 	WINPR_ASSERT(settings);
+ 
++	if ((freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) > 1) &&
++	    freerdp_settings_get_bool(settings, FreeRDP_Fullscreen) &&
++	    !freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
++	{
++		return sdl_apply_mon_max_size(sdl, pMaxWidth, pMaxHeight);
++	}
++
+ 	*pMaxWidth = 0;
+ 	*pMaxHeight = 0;
+ 
+@@ -233,6 +305,14 @@ int sdl_list_monitors(SdlContext* sdl)
+ 	if (!monitors.empty() && std::none_of(monitors.cbegin(), monitors.cend(),
+ 	                                      [](const rdpMonitor& m) { return m.is_primary; }))
+ 		monitors.at(0).is_primary = true;
++	if ((monitors.size() == 1) && !freerdp_settings_get_bool(settings, FreeRDP_UseMultimon) &&
++	    !freerdp_settings_get_bool(settings, FreeRDP_SpanMonitors) &&
++	    !freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
++	{
++		auto split = sdl_split_virtual_monitors(monitors.at(0));
++		if (!split.empty())
++			monitors = std::move(split);
++	}
+ 	return freerdp_settings_set_monitor_def_array_sorted(settings, monitors.data(),
+ 	                                                     monitors.size());
+ }
+diff --git a/client/SDL/SDL3/sdl_monitor.hpp b/client/SDL/SDL3/sdl_monitor.hpp
+index a993c9f..4f407a7 100644
+--- a/client/SDL/SDL3/sdl_monitor.hpp
++++ b/client/SDL/SDL3/sdl_monitor.hpp
+@@ -19,6 +19,8 @@
+ 
+ #pragma once
+ 
++#include <vector>
++
+ #include <freerdp/api.h>
+ #include <freerdp/freerdp.h>
+ 
+@@ -26,3 +28,4 @@
+ 
+ [[nodiscard]] int sdl_list_monitors(SdlContext* sdl);
+ [[nodiscard]] BOOL sdl_detect_monitors(SdlContext* sdl, UINT32* pMaxWidth, UINT32* ppMaxHeight);
++[[nodiscard]] std::vector<rdpMonitor> sdl_split_virtual_monitors(const rdpMonitor& canvas);
+diff --git a/libfreerdp/core/gcc.c b/libfreerdp/core/gcc.c
+index c400c05..55a3e62 100644
+--- a/libfreerdp/core/gcc.c
++++ b/libfreerdp/core/gcc.c
+@@ -720,7 +720,7 @@ BOOL gcc_write_client_data_blocks(wStream* s, const rdpMcs* mcs)
+ 
+ 	if (settings->NegotiationFlags & EXTENDED_CLIENT_DATA_SUPPORTED)
+ 	{
+-		if (settings->UseMultimon && !settings->SpanMonitors)
++		if ((settings->UseMultimon || (settings->MonitorCount > 1)) && !settings->SpanMonitors)
+ 		{
+ 			if (!gcc_write_client_monitor_data(s, mcs) ||
+ 			    !gcc_write_client_monitor_extended_data(s, mcs))

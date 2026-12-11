@@ -1,0 +1,157 @@
+#version 450
+
+// CloudRDPApp Native Vulkan Compute Shader: [MS-RDPEGFX] YUV420 / AVC 4:4:4 / AVC 4:4:4v2
+// Bit-exact integer full-range ITU-R BT.709 conversion matching Windows RDP & FreeRDP
+// (see [MS-RDPEGFX] 3.3.8.3.2 & 3.3.8.3.3, libfreerdp/primitives/prim_internal.h).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Input images:
+//   binding 0: main Y plane  (R8_UNORM,  W x H)
+//   binding 1: main UV plane (R8G8_UNORM, W/2 x H/2)  [NV12 interleaved U, V]
+//   binding 2: aux  Y plane  (R8_UNORM,  W x H)       [AVC444 stream 1 luma]
+//   binding 3: aux  UV plane (R8G8_UNORM, W/2 x H/2)  [AVC444 stream 1 chroma]
+// Output image:
+//   binding 4: persistent surface (RGBA8, W x H)
+layout(set = 0, binding = 0) uniform sampler2D uMainY;
+layout(set = 0, binding = 1) uniform sampler2D uMainUV;
+layout(set = 0, binding = 2) uniform sampler2D uAuxY;
+layout(set = 0, binding = 3) uniform sampler2D uAuxUV;
+layout(set = 0, binding = 4, rgba8) uniform image2D uDstRgba;
+
+// Modes:
+//   0 = AVC 4:2:0 (NV12 main Y + UV -> RGBA)
+//   1 = AVC 4:4:4v1 (LC=0 combined Stream 0 + Stream 1 -> RGBA)
+//   2 = AVC 4:4:4v2 (LC=0 combined Stream 0 + Stream 1 -> RGBA)
+//   3 = AVC 4:4:4v2 Luma-only (LC=1: Stream 0 NV12 -> RGBA)
+//   4 = AVC 4:4:4v2 Chroma-only refinement (LC=2: preserves Y from uMainY, refines UV from Stream 1)
+layout(push_constant) uniform PushConstants {
+    uint rectLeft;
+    uint rectTop;
+    uint rectRight;
+    uint rectBottom;
+    uint surfaceWidth;
+    uint surfaceHeight;
+    uint mode;
+    uint flags; // bit 0: swap R/B for BGRA swapchain compatibility if needed
+} pc;
+
+int fetchByte(sampler2D tex, ivec2 coord) {
+    ivec2 sz = textureSize(tex, 0);
+    ivec2 c = clamp(coord, ivec2(0), sz - ivec2(1));
+    return int(round(texelFetch(tex, c, 0).r * 255.0));
+}
+
+ivec2 fetchUV(sampler2D tex, ivec2 coord) {
+    ivec2 sz = textureSize(tex, 0);
+    ivec2 c = clamp(coord, ivec2(0), sz - ivec2(1));
+    vec2 v = texelFetch(tex, c, 0).rg;
+    return ivec2(int(round(v.r * 255.0)), int(round(v.g * 255.0)));
+}
+
+int conditionalClip(int val, int original) {
+    int outVal = clamp(val, 0, 255);
+    int diff = abs(outVal - original);
+    return (diff < 30) ? original : outVal;
+}
+
+// Fetch raw (un-interpolated) U,V for AVC 4:4:4v2 at pixel (x, y)
+ivec2 sampleAvc444v2RawUV(int x, int y, int width) {
+    if ((x & 1) == 1) {
+        int halfW = width >> 1;
+        int u = fetchByte(uAuxY, ivec2(x >> 1, y));
+        int v = fetchByte(uAuxY, ivec2(halfW + (x >> 1), y));
+        return ivec2(u, v);
+    }
+    if ((y & 1) == 0) {
+        return fetchUV(uMainUV, ivec2(x >> 1, y >> 1));
+    }
+    // Even x, odd y: packed into aux U and V planes (interleaved in R/G of uAuxUV)
+    int qW = width >> 2;
+    int qx = x >> 2;
+    int hy = y >> 1;
+    if ((x & 2) == 0) {
+        // pU[4*qx+0] = auxU[qx], pV[4*qx+0] = auxU[qW + qx]
+        int u = fetchUV(uAuxUV, ivec2(qx, hy)).r;
+        int v = fetchUV(uAuxUV, ivec2(qW + qx, hy)).r;
+        return ivec2(u, v);
+    } else {
+        // pU[4*qx+2] = auxV[qx], pV[4*qx+2] = auxV[qW + qx]
+        int u = fetchUV(uAuxUV, ivec2(qx, hy)).g;
+        int v = fetchUV(uAuxUV, ivec2(qW + qx, hy)).g;
+        return ivec2(u, v);
+    }
+}
+
+// Fetch raw U,V for AVC 4:4:4v1 at pixel (x, y)
+ivec2 sampleAvc444v1RawUV(int x, int y) {
+    if ((y & 1) == 1) {
+        int halfRow = y >> 1;
+        int band = halfRow >> 3;
+        int off = halfRow & 7;
+        int u = fetchByte(uAuxY, ivec2(x, band * 16 + off));
+        int v = fetchByte(uAuxY, ivec2(x, band * 16 + 8 + off));
+        return ivec2(u, v);
+    }
+    if ((x & 1) == 1) {
+        return fetchUV(uAuxUV, ivec2(x >> 1, y >> 1));
+    }
+    return fetchUV(uMainUV, ivec2(x >> 1, y >> 1));
+}
+
+vec4 yuvToRgba(int y, int u, int v) {
+    int d = u - 128;
+    int e = v - 128;
+    int r = clamp((256 * y + 403 * e) >> 8, 0, 255);
+    int g = clamp((256 * y - 48 * d - 120 * e) >> 8, 0, 255);
+    int b = clamp((256 * y + 475 * d) >> 8, 0, 255);
+    if ((pc.flags & 1u) != 0u) {
+        return vec4(float(b) / 255.0, float(g) / 255.0, float(r) / 255.0, 1.0);
+    }
+    return vec4(float(r) / 255.0, float(g) / 255.0, float(b) / 255.0, 1.0);
+}
+
+void main() {
+    uint px = pc.rectLeft + gl_GlobalInvocationID.x;
+    uint py = pc.rectTop + gl_GlobalInvocationID.y;
+    if (px >= pc.rectRight || py >= pc.rectBottom ||
+        px >= pc.surfaceWidth || py >= pc.surfaceHeight) {
+        return;
+    }
+
+    int x = int(px);
+    int y = int(py);
+    int width = int(pc.surfaceWidth);
+
+    int luma = fetchByte(uMainY, ivec2(x, y));
+    ivec2 uv;
+
+    if (pc.mode == 0u || pc.mode == 3u) {
+        // AVC 4:2:0 or AVC 4:4:4v2 Luma-only (LC=1)
+        uv = fetchUV(uMainUV, ivec2(x >> 1, y >> 1));
+    } else if (pc.mode == 1u) {
+        // AVC 4:4:4v1
+        uv = sampleAvc444v1RawUV(x, y);
+        if ((x & 1) == 0 && (y & 1) == 0 && (x + 1) < width && (y + 1) < int(pc.surfaceHeight)) {
+            ivec2 uv01 = sampleAvc444v1RawUV(x + 1, y);
+            ivec2 uv10 = sampleAvc444v1RawUV(x, y + 1);
+            ivec2 uv11 = sampleAvc444v1RawUV(x + 1, y + 1);
+            int u00 = conditionalClip(4 * uv.x - (uv01.x + uv10.x + uv11.x), uv.x);
+            int v00 = conditionalClip(4 * uv.y - (uv01.y + uv10.y + uv11.y), uv.y);
+            uv = ivec2(u00, v00);
+        }
+    } else {
+        // mode 2 (AVC 4:4:4v2 LC=0) or mode 4 (LC=2 chroma refinement)
+        uv = sampleAvc444v2RawUV(x, y, width);
+        if ((x & 1) == 0 && (y & 1) == 0 && (x + 1) < width && (y + 1) < int(pc.surfaceHeight)) {
+            ivec2 uv01 = sampleAvc444v2RawUV(x + 1, y, width);
+            ivec2 uv10 = sampleAvc444v2RawUV(x, y + 1, width);
+            ivec2 uv11 = sampleAvc444v2RawUV(x + 1, y + 1, width);
+            int u00 = conditionalClip(4 * uv.x - (uv01.x + uv10.x + uv11.x), uv.x);
+            int v00 = conditionalClip(4 * uv.y - (uv01.y + uv10.y + uv11.y), uv.y);
+            uv = ivec2(u00, v00);
+        }
+    }
+
+    imageStore(uDstRgba, ivec2(x, y), yuvToRgba(luma, uv.x, uv.y));
+}

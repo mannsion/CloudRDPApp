@@ -1,0 +1,301 @@
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index c6260e7..269f958 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -26,6 +26,26 @@
+ 
+ #include <freerdp/utils/string.h>
+ 
++static void configureVSync(SDL_Renderer* renderer)
++{
++	if (!renderer)
++		return;
++	const char* env = SDL_getenv("FREERDP_SDL_VSYNC");
++	if (!env || (env[0] == '\0'))
++		return;
++	int mode = 0;
++	if ((strcmp(env, "adaptive") == 0) || (strcmp(env, "-1") == 0))
++		mode = SDL_RENDERER_VSYNC_ADAPTIVE;
++	else if ((strcmp(env, "1") == 0) || (strcmp(env, "on") == 0) || (strcmp(env, "true") == 0))
++		mode = 1;
++	else if ((strcmp(env, "0") == 0) || (strcmp(env, "off") == 0) || (strcmp(env, "false") == 0))
++		mode = 0;
++	else
++		return;
++	if (!SDL_SetRenderVSync(renderer, mode) && (mode == SDL_RENDERER_VSYNC_ADAPTIVE))
++		std::ignore = SDL_SetRenderVSync(renderer, 0);
++}
++
+ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect,
+                      [[maybe_unused]] Uint32 flags)
+     : _initialW(rect.w), _initialH(rect.h), _displayID(id)
+@@ -66,6 +86,7 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
+ 	std::ignore = SDL_SyncWindow(_window);
+ 
+ 	_renderer = SDL_CreateRenderer(_window, nullptr);
++	configureVSync(_renderer);
+ 
+ 	std::ignore = resizeToScale();
+ 
+@@ -75,14 +96,15 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
+ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
+     : _window(other._window), _renderer(other._renderer), _renderTarget(other._renderTarget),
+       _gdiTexture(other._gdiTexture), _gdiTextureW(other._gdiTextureW),
+-      _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
+-      _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
+-      _monitor(other._monitor)
++      _gdiTextureH(other._gdiTextureH), _directPresent(other._directPresent),
++      _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
++      _offset_x(other._offset_x), _offset_y(other._offset_y), _monitor(other._monitor)
+ {
+ 	other._window = nullptr;
+ 	other._renderer = nullptr;
+ 	other._renderTarget = nullptr;
+ 	other._gdiTexture = nullptr;
++	other._directPresent = false;
+ }
+ 
+ SdlWindow::~SdlWindow()
+@@ -314,12 +336,14 @@ void SdlWindow::ensureRenderTarget()
+ 	{
+ 		std::ignore = SDL_SetRenderDrawColor(_renderer, 0x00, 0x00, 0x00, 0x00);
+ 		std::ignore = SDL_RenderClear(_renderer);
++		std::ignore = SDL_SetRenderTarget(_renderer, nullptr);
+ 	}
+ }
+ 
+ bool SdlWindow::drawRect(SDL_Surface* surface, SDL_Point offset, const SDL_Rect& srcRect)
+ {
+ 	WINPR_ASSERT(surface);
++	_directPresent = false;
+ 	SDL_Rect dstRect = { offset.x + srcRect.x, offset.y + srcRect.y, srcRect.w, srcRect.h };
+ 	return blit(surface, srcRect, dstRect);
+ }
+@@ -327,16 +351,59 @@ bool SdlWindow::drawRect(SDL_Surface* surface, SDL_Point offset, const SDL_Rect&
+ bool SdlWindow::drawRects(SDL_Surface* surface, SDL_Point offset,
+                           const std::vector<SDL_Rect>& rects)
+ {
+-	if (rects.empty())
++	int ww = 0;
++	int wh = 0;
++	if (_renderer && surface && (offset.x == 0) && (offset.y == 0) &&
++	    SDL_GetWindowSizeInPixels(_window, &ww, &wh) && (ww == surface->w) && (wh == surface->h))
+ 	{
+-		return drawRect(surface, offset, { 0, 0, surface->w, surface->h });
++		const bool wasMissing =
++		    !_gdiTexture || (_gdiTextureW != surface->w) || (_gdiTextureH != surface->h);
++		if (!ensureGdiTexture(surface))
++			return false;
++		if (!wasMissing)
++		{
++			if (rects.empty())
++			{
++				if (!SDL_UpdateTexture(_gdiTexture, nullptr, surface->pixels, surface->pitch))
++				{
++					SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
++					return false;
++				}
++			}
++			else
++			{
++				for (const auto& srcRect : rects)
++				{
++					if (!upload(surface, srcRect))
++						return false;
++				}
++			}
++		}
++		_directPresent = true;
++		return true;
+ 	}
+-	for (auto& srcRect : rects)
++
++	const bool wasDirect = _directPresent;
++	_directPresent = false;
++	bool rc = true;
++	if (rects.empty() || wasDirect)
+ 	{
+-		if (!drawRect(surface, offset, srcRect))
+-			return false;
++		rc = drawRect(surface, offset, { 0, 0, surface->w, surface->h });
+ 	}
+-	return true;
++	else
++	{
++		for (auto& srcRect : rects)
++		{
++			if (!drawRect(surface, offset, srcRect))
++			{
++				rc = false;
++				break;
++			}
++		}
++	}
++	if (_renderer)
++		std::ignore = SDL_SetRenderTarget(_renderer, nullptr);
++	return rc;
+ }
+ 
+ static SDL_Rect scaledDstRect(const SDL_FPoint& scale, const SDL_Rect& srcRect)
+@@ -358,6 +425,7 @@ static SDL_Rect scaledDstRect(const SDL_FPoint& scale, const SDL_Rect& srcRect)
+ bool SdlWindow::drawScaledRect(SDL_Surface* surface, const SDL_FPoint& scale,
+                                const SDL_Rect& srcRect)
+ {
++	_directPresent = false;
+ 	auto dstRect = scaledDstRect(scale, srcRect);
+ 	return blit(surface, srcRect, dstRect);
+ }
+@@ -365,38 +433,55 @@ bool SdlWindow::drawScaledRect(SDL_Surface* surface, const SDL_FPoint& scale,
+ bool SdlWindow::drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
+                                 const std::vector<SDL_Rect>& rects)
+ {
+-	if (rects.empty())
++	const bool wasDirect = _directPresent;
++	_directPresent = false;
++	bool rc = true;
++	if (rects.empty() || wasDirect)
+ 	{
+-		return drawScaledRect(surface, scale, { 0, 0, surface->w, surface->h });
++		rc = drawScaledRect(surface, scale, { 0, 0, surface->w, surface->h });
+ 	}
+-
+-	/* Upload every dirty rect before drawing any of them: scaling filters linearly, so the
+-	 * edge of each drawn rect also samples the texels just outside it. Drawn one by one,
+-	 * those can be a neighbouring dirty rect that is not uploaded yet, and the old picture
+-	 * stays behind as a faint line along the edge until that area changes again. */
+-	for (const auto& srcRect : rects)
++	else
+ 	{
+-		if (!upload(surface, srcRect))
+-			return false;
+-	}
+-	for (const auto& srcRect : rects)
+-	{
+-		if (!render(srcRect, scaledDstRect(scale, srcRect)))
+-			return false;
++		/* Upload every dirty rect before drawing any of them: scaling filters linearly, so the
++		 * edge of each drawn rect also samples the texels just outside it. Drawn one by one,
++		 * those can be a neighbouring dirty rect that is not uploaded yet, and the old picture
++		 * stays behind as a faint line along the edge until that area changes again. */
++		for (const auto& srcRect : rects)
++		{
++			if (!upload(surface, srcRect))
++			{
++				rc = false;
++				break;
++			}
++		}
++		if (rc)
++		{
++			for (const auto& srcRect : rects)
++			{
++				if (!render(srcRect, scaledDstRect(scale, srcRect)))
++				{
++					rc = false;
++					break;
++				}
++			}
++		}
+ 	}
+-	return true;
++	if (_renderer)
++		std::ignore = SDL_SetRenderTarget(_renderer, nullptr);
++	return rc;
+ }
+ 
+ bool SdlWindow::fill(Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+ {
++	_directPresent = false;
+ 	if (_renderer)
+ 	{
+ 		ensureRenderTarget();
+ 		if (!SDL_SetRenderTarget(_renderer, _renderTarget))
+ 			return false;
+-		if (!SDL_SetRenderDrawColor(_renderer, r, g, b, a))
+-			return false;
+-		return SDL_RenderClear(_renderer);
++		const bool rc = SDL_SetRenderDrawColor(_renderer, r, g, b, a) && SDL_RenderClear(_renderer);
++		std::ignore = SDL_SetRenderTarget(_renderer, nullptr);
++		return rc;
+ 	}
+ 	return fill(_window, r, g, b, a);
+ }
+@@ -593,6 +678,15 @@ bool SdlWindow::ensureGdiTexture(SDL_Surface* surface)
+ 		return false;
+ 	}
+ 	std::ignore = SDL_SetTextureBlendMode(_gdiTexture, SDL_BLENDMODE_NONE);
++	if (!SDL_UpdateTexture(_gdiTexture, nullptr, surface->pixels, surface->pitch))
++	{
++		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture (init): %s", SDL_GetError());
++		SDL_DestroyTexture(_gdiTexture);
++		_gdiTexture = nullptr;
++		_gdiTextureW = 0;
++		_gdiTextureH = 0;
++		return false;
++	}
+ 	_gdiTextureW = surface->w;
+ 	_gdiTextureH = surface->h;
+ 	return true;
+@@ -608,8 +702,6 @@ bool SdlWindow::upload(SDL_Surface* surface, const SDL_Rect& srcRect)
+ 	if (!_renderer || !surface)
+ 		return false;
+ 
+-	ensureRenderTarget();
+-
+ 	if (!ensureGdiTexture(surface))
+ 		return false;
+ 
+@@ -631,6 +723,8 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
+ 	if (!_renderer || !_gdiTexture)
+ 		return false;
+ 
++	ensureRenderTarget();
++
+ 	/* Render onto persistent render target to accumulate dirty rects */
+ 	if (!SDL_SetRenderTarget(_renderer, _renderTarget))
+ 		return false;
+@@ -642,6 +736,7 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
+ 	if (!SDL_RenderTexture(_renderer, _gdiTexture, &fsrc, &fdst))
+ 	{
+ 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_RenderTexture: %s", SDL_GetError());
++		std::ignore = SDL_SetRenderTarget(_renderer, nullptr);
+ 		return false;
+ 	}
+ 	return true;
+@@ -652,6 +747,16 @@ void SdlWindow::updateSurface()
+ 	if (!_renderer)
+ 		return;
+ 
++	if (_directPresent && _gdiTexture)
++	{
++		if (!SDL_SetRenderTarget(_renderer, nullptr))
++			return;
++		if (!SDL_RenderTexture(_renderer, _gdiTexture, nullptr, nullptr))
++			return;
++		std::ignore = SDL_RenderPresent(_renderer);
++		return;
++	}
++
+ 	ensureRenderTarget();
+ 
+ 	/* Copy accumulated render target to screen and present */
+@@ -668,6 +773,7 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
+ {
+ 	if (!_renderer || !surface)
+ 		return false;
++	_directPresent = false;
+ 	ensureRenderTarget();
+ 
+ 	const int prevW = _gdiTextureW;
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index b386c89..a79f878 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -129,6 +129,7 @@ class SdlWindow
+ 	SDL_Texture* _gdiTexture = nullptr;
+ 	int _gdiTextureW = 0;
+ 	int _gdiTextureH = 0;
++	bool _directPresent = false;
+ 	int _initialW = 0;
+ 	int _initialH = 0;
+ 	SDL_DisplayID _displayID = 0;

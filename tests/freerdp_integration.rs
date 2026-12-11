@@ -157,7 +157,7 @@ fn rdp_text(gateway_port: u16) -> String {
     .join("\r\n")
 }
 
-fn settings() -> ConnectionSettings {
+fn settings(kind: ClientKind) -> ConnectionSettings {
     let mut s = ConnectionSettings::default();
     s.display.mode = DisplayMode::FixedWindow;
     s.display.width = 1024;
@@ -165,12 +165,15 @@ fn settings() -> ConnectionSettings {
     s.audio.playback = AudioPlayback::Off;
     s.audio.microphone = false;
     s.devices.clipboard = false;
+    s.advanced.client = kind;
     s.advanced.certificates = CertPolicy::Ignore;
     s.advanced.hotkeys = HotkeyModifier::Unmanaged;
     s.advanced.auto_reconnect = false;
     s.advanced.grab_keyboard = false;
     s.advanced.log_level = LogLevel::Debug;
-    s.advanced.extra_args = "-sdl-connection-dialog".to_owned();
+    if kind == ClientKind::Sdl {
+        s.advanced.extra_args = "-sdl-connection-dialog".to_owned();
+    }
     s
 }
 
@@ -195,6 +198,11 @@ async fn run_once(root: &Path, seen: Arc<Seen>, client: &freerdp::Client, child_
 
     let opened = Arc::new(Mutex::new(Vec::<String>::new()));
     let opened_sink = opened.clone();
+    let clients = match client.kind {
+        ClientKind::Sdl => Clients { sdl: Some(client.clone()), native: None, x11: None },
+        ClientKind::Native => Clients { sdl: None, native: Some(client.clone()), x11: None },
+        ClientKind::X11 => Clients { sdl: None, native: None, x11: Some(client.clone()) },
+    };
     let backend = Backend::with_parts(BackendParts {
         auth,
         feed: FeedClient::for_testing(http, "http://127.0.0.1:9/unused"),
@@ -204,7 +212,7 @@ async fn run_once(root: &Path, seen: Arc<Seen>, client: &freerdp::Client, child_
         sdl_config: root.join("config").join("freerdp").join("sdl-freerdp.json"),
         helper_exe: PathBuf::from(env!("CARGO_BIN_EXE_cloudrdpapp")),
         url_handler_exe: None,
-        clients: Clients { sdl: Some(client.clone()), x11: None },
+        clients,
         child_env,
         open_url: Arc::new(move |url: &str| opened_sink.lock().unwrap().push(url.to_owned())),
         status: Arc::new(|text| eprintln!("status: {text}")),
@@ -216,10 +224,10 @@ async fn run_once(root: &Path, seen: Arc<Seen>, client: &freerdp::Client, child_
     let events_sink = events.clone();
     let sink: EventSink = Arc::new(move |event| events_sink.lock().unwrap().push(event));
     let session = backend
-        .connect_rdp(&rdp_text(gateway_port), "Integration Desk", &settings(), None, None, sink)
+        .connect_rdp(&rdp_text(gateway_port), "Integration Desk", &settings(client.kind), None, None, sink)
         .await
         .expect("FreeRDP should start");
-    assert_eq!(session.client, ClientKind::Sdl);
+    assert_eq!(session.client, client.kind);
 
     let mut code = None;
     let mut exited = false;
@@ -300,6 +308,45 @@ async fn silent_gateway_sign_in_with_real_freerdp() {
     assert!(forms.iter().all(|f| f.get("grant_type").map(String::as_str) == Some("refresh_token")), "{context}");
 
     // FreeRDP gave up because of the 401, not earlier.
+    assert_ne!(code, Some(0), "{context}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_gateway_sign_in_with_native_engine() {
+    cloudrdpapp::install_crypto_provider();
+    let Some(client) = freerdp::detect(ClientKind::Native, "") else {
+        eprintln!("skipped: cloudrdp-engine is not installed");
+        return;
+    };
+    assert!(client.supports_helper(), "cloudrdp-engine must expose FreeRDP 3.32+");
+
+    let root = std::env::temp_dir().join(format!("cloudrdpapp-native-it-{}", cloudrdpapp::util::random_token(6)));
+    let env = vec![
+        ("XDG_CONFIG_HOME".to_owned(), root.join("config").to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".to_owned(), root.join("data").to_string_lossy().into_owned()),
+        ("XDG_CACHE_HOME".to_owned(), root.join("xdg-cache").to_string_lossy().into_owned()),
+        ("CLOUDRDP_HEADLESS".to_owned(), "1".to_owned()),
+    ];
+
+    let seen = Arc::new(Seen::default());
+    let Outcome { code, log } = run_once(&root, seen.clone(), &client, env).await;
+
+    let heads = seen.gateway_heads.lock().unwrap().clone();
+    let forms = seen.entra_forms.lock().unwrap().clone();
+    let context = format!("exit code {code:?}\ngateway saw {heads:#?}\nEntra saw {forms:#?}\nengine log:\n{log}");
+
+    let head = heads.first().unwrap_or_else(|| panic!("the fake gateway saw no request\n{context}"));
+    assert!(head.starts_with("POST /api/arm/v2/connections "), "{context}");
+    assert!(
+        head.lines().any(|l| l.trim().eq_ignore_ascii_case(&format!("Authorization: Bearer {FAKE_TOKEN}"))),
+        "{context}"
+    );
+    let grant = forms
+        .iter()
+        .find(|f| f.get("grant_type").map(String::as_str) == Some("refresh_token"))
+        .unwrap_or_else(|| panic!("Entra saw no refresh_token grant\n{context}"));
+    assert_eq!(grant.get("refresh_token").map(String::as_str), Some("refresh-1"), "{context}");
     assert_ne!(code, Some(0), "{context}");
     let _ = std::fs::remove_dir_all(&root);
 }

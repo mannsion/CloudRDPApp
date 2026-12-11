@@ -67,6 +67,11 @@ pub fn freerdp_sdl_config() -> PathBuf {
     xdg("XDG_CONFIG_HOME", &[".config"]).join("freerdp").join("sdl-freerdp.json")
 }
 
+/// Optional isolated patched FreeRDP build directory (`~/.local/lib/cloudrdpapp/freerdp/bin`).
+pub fn bundled_freerdp_bin_dir() -> PathBuf {
+    home().join(".local").join("lib").join(APP_DIR).join("freerdp").join("bin")
+}
+
 /// Create a directory (and parents) that only the current user can access.
 pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

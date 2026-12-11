@@ -1,0 +1,21 @@
+diff --git a/libfreerdp/codec/h264_ffmpeg.c b/libfreerdp/codec/h264_ffmpeg.c
+index ceac9f4..54fc687 100644
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -1420,6 +1420,16 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
+ 	}
+ #endif
+ 
++#ifdef WITH_FFMPEG_HWACCEL
++		if (!sys->hwctx)
++#endif
++		{
++			/* Slice-based multithreading parallelizes high-resolution H.264 frames across
++			 * CPU cores without adding the multi-frame buffering delay of FF_THREAD_FRAME. */
++			sys->codecDecoderContext->thread_type = FF_THREAD_SLICE;
++			sys->codecDecoderContext->thread_count = 0;
++		}
++
+ 		if (avcodec_open2(sys->codecDecoderContext, sys->codecDecoder, nullptr) < 0)
+ 		{
+ 			WLog_Print(h264->log, WLOG_ERROR, "Failed to open libav codec");

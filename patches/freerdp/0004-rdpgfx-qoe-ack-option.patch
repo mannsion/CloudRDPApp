@@ -1,0 +1,36 @@
+diff --git a/channels/rdpgfx/client/rdpgfx_main.c b/channels/rdpgfx/client/rdpgfx_main.c
+index 13fa8c8..2ec2e08 100644
+--- a/channels/rdpgfx/client/rdpgfx_main.c
++++ b/channels/rdpgfx/client/rdpgfx_main.c
+@@ -2760,6 +2760,11 @@ static UINT init_plugin_cb(GENERIC_DYNVC_PLUGIN* base, rdpContext* rcontext,
+ 	    freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxSuspendFrameAck);
+ 	gfx->MaxCacheSlots =
+ 	    freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxSmallCache) ? 4096 : 25600;
++	{
++		const char* qoe = getenv("FREERDP_GFX_QOE_ACK");
++		if (qoe && ((strcmp(qoe, "1") == 0) || (strcmp(qoe, "true") == 0)))
++			(void)freerdp_settings_set_bool(gfx->rdpcontext->settings, FreeRDP_GfxSendQoeAck, TRUE);
++	}
+ 
+ 	RdpgfxClientContextInt* context =
+ 	    (RdpgfxClientContextInt*)calloc(1, sizeof(RdpgfxClientContextInt));
+diff --git a/client/common/cmdline.c b/client/common/cmdline.c
+index 7b069ec..6535f3f 100644
+--- a/client/common/cmdline.c
++++ b/client/common/cmdline.c
+@@ -2623,6 +2623,15 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
+ 					                                    bval == PARSE_OFF))
+ 						rc = COMMAND_LINE_ERROR;
+ 				}
++				else if (option_starts_with("qoe-ack", val))
++				{
++					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
++					if (bval == PARSE_FAIL)
++						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
++					else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxSendQoeAck,
++					                                    bval != PARSE_OFF))
++						rc = COMMAND_LINE_ERROR;
++				}
+ #if defined(WITH_GFX_AV1)
+ 				else if (option_starts_with("AV1", val))
+ 				{

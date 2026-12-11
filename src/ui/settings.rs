@@ -40,6 +40,12 @@ const DISPLAY_MODES: &[(DisplayMode, &str)] = &[
     (DisplayMode::DynamicWindow, "Resizable window"),
     (DisplayMode::FixedWindow, "Fixed-size window"),
 ];
+const ULTRAWIDE_SPLIT: &[(UltrawideSplit, &str)] = &[
+    (UltrawideSplit::Off, "Off"),
+    (UltrawideSplit::Auto, "Automatic (> 4096 px)"),
+    (UltrawideSplit::Two, "2 virtual monitors"),
+    (UltrawideSplit::Three, "3 virtual monitors"),
+];
 const SCALE_MODES: &[(ScaleMode, &str)] = &[(ScaleMode::Auto, "Automatic"), (ScaleMode::Custom, "Custom")];
 const CONNECTION_BAR: &[(ConnectionBar, &str)] = &[
     (ConnectionBar::AutoHide, "Auto-hide (top edge)"),
@@ -51,6 +57,10 @@ const CODECS: &[(GraphicsCodec, &str)] = &[
     (GraphicsCodec::Avc420, "AVC 4:2:0"),
     (GraphicsCodec::Progressive, "RemoteFX"),
     (GraphicsCodec::Legacy, "Legacy bitmaps"),
+];
+const FRAME_PACING: &[(FramePacing, &str)] = &[
+    (FramePacing::Auto, "Automatic"),
+    (FramePacing::Unthrottled, "Low latency (no frame ack)"),
 ];
 const NETWORKS: &[(NetworkProfile, &str)] = &[
     (NetworkProfile::Auto, "Detect automatically"),
@@ -72,10 +82,23 @@ const AUDIO_QUALITY: &[(AudioQuality, &str)] =
     &[(AudioQuality::High, "High"), (AudioQuality::Medium, "Medium"), (AudioQuality::Dynamic, "Dynamic")];
 const DRIVES: &[(DriveSharing, &str)] =
     &[(DriveSharing::Off, "Off"), (DriveSharing::Home, "Home folder"), (DriveSharing::Folder, "A chosen folder")];
-const CLIENTS: &[(ClientKind, &str)] =
-    &[(ClientKind::Sdl, "SDL"), (ClientKind::X11, "X11")];
+const CAMERA_BACKENDS: &[(CameraBackend, &str)] = &[
+    (CameraBackend::V4l2, "V4L2 (direct device)"),
+    (CameraBackend::PipeWire, "PipeWire (shared / virtual)"),
+];
+const CLIENTS: &[(ClientKind, &str)] = &[
+    (ClientKind::Sdl, "SDL"),
+    (ClientKind::Native, "Native Vulkan (experimental)"),
+    (ClientKind::X11, "X11"),
+];
 const VIDEO_BACKENDS: &[(VideoBackend, &str)] =
     &[(VideoBackend::Auto, "Automatic"), (VideoBackend::Wayland, "Wayland"), (VideoBackend::X11, "X11 (XWayland)")];
+const RENDER_DRIVERS: &[(RenderDriver, &str)] = &[
+    (RenderDriver::Auto, "Automatic"),
+    (RenderDriver::Vulkan, "Vulkan"),
+    (RenderDriver::Gpu, "SDL GPU"),
+    (RenderDriver::OpenGl, "OpenGL"),
+];
 const HOST_AUTH: &[(HostAuth, &str)] = &[
     (HostAuth::Auto, "Automatic"),
     (HostAuth::EntraSso, "Single sign-on"),
@@ -345,6 +368,14 @@ fn display_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage 
         |s| s.display.multi_monitor,
         |s, v| s.display.multi_monitor = v,
     );
+    let split_row = rows.combo(
+        &display,
+        "Split ultrawide monitor",
+        "Present one wide display as seamless side-by-side Windows monitors inside a single window. Helps Windows Snap on 49–57″ monitors and keeps each virtual monitor within the 4096 px H.264 encoder limit.",
+        ULTRAWIDE_SPLIT,
+        |s| s.display.ultrawide_split,
+        |s, v| s.display.ultrawide_split = v,
+    );
     let width_row = rows.spin(
         &display,
         "Window width",
@@ -373,13 +404,23 @@ fn display_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage 
 
     // Only show the rows that mean something in the chosen mode: full screen
     // always uses the monitor's own resolution, so it has no size to set.
+    let split_for_mode = split_row.clone();
+    let monitors_for_mode = monitors_row.clone();
     bind_visibility(&mode_row, &rows.shared, move |s| {
         let mode = s.display.mode;
-        monitors_row.set_visible(mode == DisplayMode::Fullscreen);
+        monitors_for_mode.set_visible(mode == DisplayMode::Fullscreen);
+        split_for_mode.set_visible(mode != DisplayMode::FixedWindow && !(mode == DisplayMode::Fullscreen && s.display.multi_monitor));
         width_row.set_visible(mode != DisplayMode::Fullscreen);
         height_row.set_visible(mode != DisplayMode::Fullscreen);
         stretch_row.set_visible(mode == DisplayMode::FixedWindow);
     });
+    {
+        let shared = rows.shared.clone();
+        monitors_row.connect_active_notify(move |_| {
+            let s = shared.borrow();
+            split_row.set_visible(s.display.mode != DisplayMode::FixedWindow && !(s.display.mode == DisplayMode::Fullscreen && s.display.multi_monitor));
+        });
+    }
 
     let local = context.local_scale.map(|p| format!(" (this monitor: {p} %)")).unwrap_or_default();
     let scaling = group(&page, "Scaling", "How large text and controls are drawn inside Windows.");
@@ -427,6 +468,14 @@ fn graphics_page(rows: &Rows) -> adw::PreferencesPage {
         NETWORKS,
         |s| s.graphics.network,
         |s, v| s.graphics.network = v,
+    );
+    rows.combo(
+        &quality,
+        "Frame pacing",
+        "Automatic acknowledges every frame for flow control. Low latency suspends per-frame acks so scrolling and dragging don't wait on every network round trip (best on fast links).",
+        FRAME_PACING,
+        |s| s.graphics.frame_pacing,
+        |s, v| s.graphics.frame_pacing = v,
     );
     rows.switch(
         &quality,
@@ -522,7 +571,23 @@ fn devices_page(rows: &Rows) -> adw::PreferencesPage {
         folder_row.set_visible(s.devices.drives == DriveSharing::Folder);
     });
     let hardware = group(&page, "Hardware", "These need support on the host and may be blocked by its policy.");
-    rows.switch(&hardware, "Camera", "Redirects local cameras.", |s| s.devices.camera, |s, v| s.devices.camera = v);
+    let camera_row =
+        rows.switch(&hardware, "Camera", "Redirects local cameras.", |s| s.devices.camera, |s, v| s.devices.camera = v);
+    let camera_backend_row = rows.combo(
+        &hardware,
+        "Camera backend",
+        "V4L2 accesses /dev/video* directly. PipeWire uses GStreamer pipewiresrc to share cameras across apps or expose OBS virtual cameras.",
+        CAMERA_BACKENDS,
+        |s| s.devices.camera_backend,
+        |s, v| s.devices.camera_backend = v,
+    );
+    camera_backend_row.set_visible(rows.shared.borrow().devices.camera);
+    {
+        let shared = rows.shared.clone();
+        camera_row.connect_active_notify(move |_| {
+            camera_backend_row.set_visible(shared.borrow().devices.camera);
+        });
+    }
     rows.switch(&hardware, "Printers", "Makes local printers available remotely.", |s| s.devices.printers, |s, v| s.devices.printers = v);
     rows.switch(&hardware, "Smart cards", "", |s| s.devices.smartcards, |s, v| s.devices.smartcards = v);
     page
@@ -535,7 +600,7 @@ fn advanced_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage
     rows.combo(
         &client,
         "Client",
-        "SDL runs natively on Wayland and is actively developed. X11 runs through XWayland.",
+        "SDL is the recommended daily driver (runs on CloudRDPApp's patched FreeRDP 3.33). Native Vulkan uses cloudrdp-engine directly on Wayland with MAILBOX pacing and incremental present. X11 runs through XWayland.",
         CLIENTS,
         |s| s.advanced.client,
         |s, v| s.advanced.client = v,
@@ -554,6 +619,14 @@ fn advanced_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage
         VIDEO_BACKENDS,
         |s| s.advanced.video_backend,
         |s, v| s.advanced.video_backend = v,
+    );
+    rows.combo(
+        &client,
+        "SDL renderer",
+        "SDL client only. Vulkan or SDL GPU can reduce texture-upload and compositor overhead on high-resolution displays compared to OpenGL.",
+        RENDER_DRIVERS,
+        |s| s.advanced.render_driver,
+        |s, v| s.advanced.render_driver = v,
     );
 
     let sign_in = group(&page, "Sign-in", "");
@@ -606,6 +679,13 @@ fn advanced_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage
         "Retries up to 20 times when the network drops.",
         |s| s.advanced.auto_reconnect,
         |s, v| s.advanced.auto_reconnect = v,
+    );
+    rows.switch(
+        &connection,
+        "Try AVD UDP Shortpath (managed networks)",
+        "Probes direct UDP 3390 to the AVD session host when connected over a corporate VPN or ExpressRoute. Falls back cleanly to TCP WebSocket in 4 s if unreachable.",
+        |s| s.advanced.udp_shortpath,
+        |s, v| s.advanced.udp_shortpath = v,
     );
 
     let troubleshooting = group(&page, "Troubleshooting", "");
@@ -694,7 +774,12 @@ mod tests {
             }
         }
         check(DISPLAY_MODES, &[DisplayMode::Fullscreen, DisplayMode::DynamicWindow, DisplayMode::FixedWindow]);
+        check(
+            ULTRAWIDE_SPLIT,
+            &[UltrawideSplit::Off, UltrawideSplit::Auto, UltrawideSplit::Two, UltrawideSplit::Three],
+        );
         check(CODECS, &[GraphicsCodec::Avc444, GraphicsCodec::Avc420, GraphicsCodec::Progressive, GraphicsCodec::Legacy]);
+        check(FRAME_PACING, &[FramePacing::Auto, FramePacing::Unthrottled]);
         check(
             NETWORKS,
             &[
@@ -710,6 +795,7 @@ mod tests {
         check(PLAYBACK, &[AudioPlayback::Local, AudioPlayback::Remote, AudioPlayback::Off]);
         check(AUDIO_QUALITY, &[AudioQuality::High, AudioQuality::Medium, AudioQuality::Dynamic]);
         check(DRIVES, &[DriveSharing::Off, DriveSharing::Home, DriveSharing::Folder]);
+        check(CAMERA_BACKENDS, &[CameraBackend::V4l2, CameraBackend::PipeWire]);
         check(HOST_AUTH, &[HostAuth::Auto, HostAuth::EntraSso, HostAuth::Password]);
         check(CERTS, &[CertPolicy::Ask, CertPolicy::TrustOnFirstUse, CertPolicy::Ignore]);
         check(
@@ -726,7 +812,8 @@ mod tests {
         check(CONNECTION_BAR, &[ConnectionBar::AutoHide, ConnectionBar::Pinned, ConnectionBar::Off]);
         check(LOG_LEVELS, &[LogLevel::Warn, LogLevel::Info, LogLevel::Debug, LogLevel::Trace]);
         check(VIDEO_BACKENDS, &[VideoBackend::Auto, VideoBackend::Wayland, VideoBackend::X11]);
-        check(CLIENTS, &[ClientKind::Sdl, ClientKind::X11]);
+        check(RENDER_DRIVERS, &[RenderDriver::Auto, RenderDriver::Vulkan, RenderDriver::Gpu, RenderDriver::OpenGl]);
+        check(CLIENTS, &[ClientKind::Sdl, ClientKind::Native, ClientKind::X11]);
         check(CONNECT_AUTH, &[ConnectAuth::Silent, ConnectAuth::Browser]);
         check(SCALE_MODES, &[ScaleMode::Auto, ScaleMode::Custom]);
         check(AUDIO_BACKENDS, &[AudioBackend::Pulse, AudioBackend::Alsa]);

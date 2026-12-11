@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use super::file::RdpFile;
 use crate::config::{
-    AudioPlayback, CertPolicy, ClientKind, ConnectionBar, ConnectionSettings, DisplayMode,
-    DriveSharing, GraphicsCodec, HostAuth, ScaleMode, VideoBackend,
+    AudioPlayback, CameraBackend, CertPolicy, ClientKind, ConnectionBar, ConnectionSettings,
+    DisplayMode, DriveSharing, FramePacing, GraphicsCodec, HostAuth, ScaleMode, UltrawideSplit,
+    VideoBackend,
 };
 use crate::util;
 
@@ -149,6 +150,10 @@ pub fn build(input: LaunchInput<'_>) -> Result<LaunchPlan, String> {
                 rdp.set_int("use multimon", i64::from(display.multi_monitor));
                 if display.multi_monitor {
                     args.push("/multimon".into());
+                } else if display.ultrawide_split != UltrawideSplit::Off {
+                    // Enable MS-RDPEDISP so virtual split layouts stay in sync
+                    // across fullscreen activation and display-scale changes.
+                    args.push("/dynamic-resolution".into());
                 }
             }
             DisplayMode::DynamicWindow => {
@@ -205,15 +210,28 @@ pub fn build(input: LaunchInput<'_>) -> Result<LaunchPlan, String> {
 
     // --- graphics ----------------------------------------------------------
     args.push(format!("/network:{}", settings.graphics.network.freerdp_value()));
-    args.push(
-        match settings.graphics.codec {
-            GraphicsCodec::Avc444 => "/gfx:AVC444:on,AVC420:on,RFX:on",
-            GraphicsCodec::Avc420 => "/gfx:AVC420:on,RFX:on",
-            GraphicsCodec::Progressive => "/gfx:RFX:on,progressive:on",
-            GraphicsCodec::Legacy => "-gfx",
+    // FreeRDP defaults GfxSmallCache to ON (4,096 slots instead of 25,600),
+    // which thrashes heavily on high-resolution displays. Always disable it
+    // whenever GFX is enabled.
+    let gfx_arg = match settings.graphics.codec {
+        GraphicsCodec::Avc444 => Some("/gfx:AVC444:on,AVC420:on,RFX:on,small-cache:off"),
+        GraphicsCodec::Avc420 => Some("/gfx:AVC420:on,RFX:on,small-cache:off"),
+        GraphicsCodec::Progressive => Some("/gfx:RFX:on,progressive:on,small-cache:off"),
+        GraphicsCodec::Legacy => None,
+    };
+    match gfx_arg {
+        Some(base) => {
+            let mut value = base.to_owned();
+            if settings.graphics.frame_pacing == FramePacing::Unthrottled {
+                value.push_str(",frame-ack:off");
+            }
+            args.push(value);
+            // Ignored by stock FreeRDP; activates RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU
+            // on CloudRDPApp's patched FreeRDP build for adaptive server encoding.
+            env.push(("FREERDP_GFX_QOE_ACK".into(), "1".into()));
         }
-        .into(),
-    );
+        None => args.push("-gfx".into()),
+    }
     args.push("/bpp:32".into());
     let g = &settings.graphics;
     for (enabled, name) in [
@@ -275,7 +293,12 @@ pub fn build(input: LaunchInput<'_>) -> Result<LaunchPlan, String> {
         }
     }
     if devices.camera {
-        args.push("/dvc:rdpecam".into());
+        match devices.camera_backend {
+            CameraBackend::V4l2 => args.push("/dvc:rdpecam".into()),
+            CameraBackend::PipeWire => {
+                args.push("/dvc:rdpecam,sys:gst,pipeline:pipewiresrc,name:PipeWire Camera".into());
+            }
+        }
     }
     if devices.printers {
         args.push("/printer".into());
@@ -289,23 +312,51 @@ pub fn build(input: LaunchInput<'_>) -> Result<LaunchPlan, String> {
     args.push(if advanced.grab_keyboard { "+grab-keyboard" } else { "-grab-keyboard" }.into());
     rdp.set_int("keyboardhook", i64::from(advanced.grab_keyboard));
     match (advanced.certificates, client) {
-        // The SDL client asks in a dialog. The X11 client would ask on a
-        // terminal that does not exist here, so it pins on first use instead.
+        // The SDL client asks in a dialog. The X11 and native Vulkan clients
+        // pin on first use instead of blocking on a non-existent terminal.
         (CertPolicy::Ask, ClientKind::Sdl) => {}
-        (CertPolicy::Ask, ClientKind::X11) | (CertPolicy::TrustOnFirstUse, _) => args.push("/cert:tofu".into()),
+        (CertPolicy::Ask, ClientKind::X11 | ClientKind::Native) | (CertPolicy::TrustOnFirstUse, _) => {
+            args.push("/cert:tofu".into())
+        }
         (CertPolicy::Ignore, _) => args.push("/cert:ignore".into()),
     }
     if advanced.auto_reconnect {
         args.push("+auto-reconnect".into());
         args.push("/auto-reconnect-max-retries:20".into());
     }
+    if advanced.udp_shortpath && is_avd {
+        // Ignored by stock FreeRDP; probes AVD Managed Shortpath UDP 3390 with
+        // automatic non-blocking fallback to the TCP WebSocket gateway.
+        env.push(("FREERDP_AVD_SHORTPATH".into(), "managed".into()));
+    }
     args.push(format!("/log-level:{}", advanced.log_level.freerdp_value()));
 
-    if client == ClientKind::Sdl {
-        match advanced.video_backend {
-            VideoBackend::Auto => {}
-            VideoBackend::Wayland => env.push(("SDL_VIDEODRIVER".into(), "wayland".into())),
-            VideoBackend::X11 => env.push(("SDL_VIDEODRIVER".into(), "x11".into())),
+    if matches!(client, ClientKind::Sdl | ClientKind::Native) {
+        if client == ClientKind::Sdl {
+            match advanced.video_backend {
+                VideoBackend::Auto => {}
+                VideoBackend::Wayland => env.push(("SDL_VIDEODRIVER".into(), "wayland".into())),
+                VideoBackend::X11 => env.push(("SDL_VIDEODRIVER".into(), "x11".into())),
+            }
+            if let Some(driver) = advanced.render_driver.sdl_value() {
+                env.push(("SDL_RENDER_DRIVER".into(), driver.into()));
+            }
+        } else if !remote_app && display.mode == DisplayMode::Fullscreen {
+            env.push(("CLOUDRDP_FULLSCREEN".into(), "1".into()));
+        }
+        if settings.graphics.frame_pacing == FramePacing::Unthrottled {
+            // Disables blocking VSync stalls on CloudRDPApp's patched SDL3 client
+            // and selects low-latency MAILBOX/IMMEDIATE pacing in cloudrdp-engine.
+            env.push(("FREERDP_SDL_VSYNC".into(), "0".into()));
+        }
+        if !remote_app
+            && !display.multi_monitor
+            && display.mode != DisplayMode::FixedWindow
+            && let Some(split) = display.ultrawide_split.env_value()
+        {
+            // Splits a single ultrawide display into seamless virtual monitors
+            // inside one window (supported by both patched SDL3 and cloudrdp-engine).
+            env.push(("FREERDP_SDL_SPLIT_MONITORS".into(), split.into()));
         }
     }
 
@@ -359,7 +410,7 @@ pub fn args_payload(rdp_path: &Path, args: &[String]) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AudioBackend, AudioQuality, HotkeyModifier, LogLevel, NetworkProfile};
+    use crate::config::{AudioBackend, AudioQuality, HotkeyModifier, LogLevel, NetworkProfile, RenderDriver};
     use crate::rdp::file::SAMPLE_AVD_RDP;
 
     fn input<'a>(settings: &'a ConnectionSettings, rdp: &str) -> LaunchInput<'a> {
@@ -396,7 +447,7 @@ mod tests {
             "/wm-class:io.github.mannsion.CloudRDPApp",
             "/f",
             "/network:auto",
-            "/gfx:AVC444:on,AVC420:on,RFX:on",
+            "/gfx:AVC444:on,AVC420:on,RFX:on,small-cache:off",
             "+fonts",
             "+wallpaper",
             "/sound:sys:pulse,quality:high",
@@ -421,7 +472,7 @@ mod tests {
         assert_eq!(plan.rdp.get_int("keyboardhook"), Some(1));
         // Routing properties are untouched.
         assert_eq!(plan.rdp.get("loadbalanceinfo"), Some("mth://localhost/11111111-2222/33333333-4444"));
-        assert!(plan.env.is_empty());
+        assert_eq!(plan.env, vec![("FREERDP_GFX_QOE_ACK".to_owned(), "1".to_owned())]);
     }
 
     #[test]
@@ -543,6 +594,7 @@ mod tests {
         let mut settings = ConnectionSettings::default();
         settings.graphics.codec = GraphicsCodec::Avc420;
         settings.graphics.network = NetworkProfile::Lan;
+        settings.graphics.frame_pacing = FramePacing::Unthrottled;
         settings.graphics.wallpaper = false;
         settings.graphics.video_channel = true;
         settings.audio.backend = AudioBackend::Alsa;
@@ -557,10 +609,11 @@ mod tests {
         settings.advanced.grab_keyboard = false;
         settings.advanced.log_level = LogLevel::Debug;
         settings.advanced.video_backend = VideoBackend::X11;
+        settings.advanced.render_driver = RenderDriver::Vulkan;
         settings.advanced.hotkeys = HotkeyModifier::Disabled;
         let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
         for expected in [
-            "/gfx:AVC420:on,RFX:on",
+            "/gfx:AVC420:on,RFX:on,small-cache:off,frame-ack:off",
             "/network:lan",
             "-wallpaper",
             "+video",
@@ -577,7 +630,15 @@ mod tests {
         assert!(!plan.args.iter().any(|a| a.starts_with("/microphone") || a == "+auto-reconnect"));
         assert_eq!(plan.rdp.get("drivestoredirect"), Some("*"));
         assert_eq!(plan.rdp.get_int("keyboardhook"), Some(0));
-        assert_eq!(plan.env, vec![("SDL_VIDEODRIVER".to_owned(), "x11".to_owned())]);
+        assert_eq!(
+            plan.env,
+            vec![
+                ("FREERDP_GFX_QOE_ACK".to_owned(), "1".to_owned()),
+                ("SDL_VIDEODRIVER".to_owned(), "x11".to_owned()),
+                ("SDL_RENDER_DRIVER".to_owned(), "vulkan".to_owned()),
+                ("FREERDP_SDL_VSYNC".to_owned(), "0".to_owned()),
+            ]
+        );
 
         settings.audio.playback = AudioPlayback::Off;
         settings.graphics.codec = GraphicsCodec::Legacy;
@@ -643,5 +704,49 @@ mod tests {
         assert_eq!(nearest_device_scale(125), 140);
         assert_eq!(nearest_device_scale(145), 140);
         assert_eq!(nearest_device_scale(200), 180);
+    }
+
+    #[test]
+    fn ultrawide_split_sets_env_and_dynamic_resolution() {
+        let mut settings = ConnectionSettings::default();
+        settings.display.ultrawide_split = UltrawideSplit::Auto;
+        let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+        assert!(has(&plan, "/dynamic-resolution"));
+        assert!(plan.env.contains(&("FREERDP_SDL_SPLIT_MONITORS".to_owned(), "auto".to_owned())));
+
+        // Disabled when true multi-monitor is enabled.
+        settings.display.multi_monitor = true;
+        let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+        assert!(!plan.env.iter().any(|(k, _)| k == "FREERDP_SDL_SPLIT_MONITORS"));
+    }
+
+    #[test]
+    fn shortpath_and_pipewire_camera_options() {
+        let mut settings = ConnectionSettings::default();
+        settings.devices.camera = true;
+        settings.devices.camera_backend = CameraBackend::PipeWire;
+        settings.advanced.udp_shortpath = true;
+        let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+        assert!(has(&plan, "/dvc:rdpecam,sys:gst,pipeline:pipewiresrc,name:PipeWire Camera"));
+        assert!(plan.env.contains(&("FREERDP_AVD_SHORTPATH".to_owned(), "managed".to_owned())));
+
+        // Non-AVD connections do not enable AVD Shortpath override.
+        let non_avd = build(input(&settings, "full address:s:server.example\r\n")).unwrap();
+        assert!(!non_avd.env.iter().any(|(k, _)| k == "FREERDP_AVD_SHORTPATH"));
+    }
+
+    #[test]
+    fn native_vulkan_client_gets_tofu_fullscreen_and_low_latency_env() {
+        let mut settings = ConnectionSettings::default();
+        settings.display.ultrawide_split = UltrawideSplit::Auto;
+        settings.graphics.frame_pacing = FramePacing::Unthrottled;
+        let mut inp = input(&settings, SAMPLE_AVD_RDP);
+        inp.client = ClientKind::Native;
+        let plan = build(inp).unwrap();
+        assert!(has(&plan, "/cert:tofu"));
+        assert!(plan.env.contains(&("CLOUDRDP_FULLSCREEN".to_owned(), "1".to_owned())));
+        assert!(plan.env.contains(&("FREERDP_SDL_VSYNC".to_owned(), "0".to_owned())));
+        assert!(plan.env.contains(&("FREERDP_SDL_SPLIT_MONITORS".to_owned(), "auto".to_owned())));
+        assert!(!plan.env.iter().any(|(k, _)| k == "SDL_RENDER_DRIVER" || k == "SDL_VIDEODRIVER"));
     }
 }

@@ -45,12 +45,41 @@ pub enum ConnectionBar {
     Off,
 }
 
+/// How a single ultrawide monitor is exposed to the remote Windows session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum UltrawideSplit {
+    /// Report the physical monitor as one display (default).
+    #[default]
+    Off,
+    /// Split automatically when the monitor is wider than 4096 px (e.g.
+    /// 7680×2160 becomes two seamless 3840×2160 virtual monitors inside one window).
+    Auto,
+    /// Always split into 2 equal side-by-side virtual monitors.
+    Two,
+    /// Always split into 3 equal side-by-side virtual monitors.
+    Three,
+}
+
+impl UltrawideSplit {
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            UltrawideSplit::Off => None,
+            UltrawideSplit::Auto => Some("auto"),
+            UltrawideSplit::Two => Some("2"),
+            UltrawideSplit::Three => Some("3"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplaySettings {
     pub mode: DisplayMode,
     /// Span every monitor (full screen only).
     pub multi_monitor: bool,
+    /// Split a single ultrawide monitor into virtual monitors inside one window.
+    pub ultrawide_split: UltrawideSplit,
     /// Initial window size, and the remote resolution of a fixed window.
     pub width: u32,
     pub height: u32,
@@ -69,6 +98,7 @@ impl Default for DisplaySettings {
         Self {
             mode: DisplayMode::Fullscreen,
             multi_monitor: false,
+            ultrawide_split: UltrawideSplit::Off,
             width: 1920,
             height: 1080,
             scale: ScaleMode::Auto,
@@ -122,11 +152,24 @@ impl NetworkProfile {
     }
 }
 
+/// How FreeRDP acknowledges decoded graphics frames back to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FramePacing {
+    /// Acknowledge every frame (standard RDP flow control).
+    #[default]
+    Auto,
+    /// Suspend per-frame acknowledgements (`/gfx:...,frame-ack:off`) so the
+    /// server streams updates without waiting on every round-trip ack.
+    Unthrottled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphicsSettings {
     pub codec: GraphicsCodec,
     pub network: NetworkProfile,
+    pub frame_pacing: FramePacing,
     pub wallpaper: bool,
     pub themes: bool,
     pub font_smoothing: bool,
@@ -142,6 +185,7 @@ impl Default for GraphicsSettings {
         Self {
             codec: GraphicsCodec::Avc444,
             network: NetworkProfile::Auto,
+            frame_pacing: FramePacing::Auto,
             wallpaper: true,
             themes: true,
             font_smoothing: true,
@@ -237,6 +281,18 @@ pub enum DriveSharing {
     Folder,
 }
 
+/// Capture backend for redirected cameras (`MS-RDPECAM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraBackend {
+    /// Direct Video4Linux2 devices (`/dev/video*`).
+    #[default]
+    V4l2,
+    /// PipeWire camera stream via GStreamer (`pipewiresrc`), allowing shared
+    /// camera access and virtual cameras (e.g. OBS).
+    PipeWire,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceSettings {
@@ -244,6 +300,7 @@ pub struct DeviceSettings {
     pub drives: DriveSharing,
     pub shared_folder: String,
     pub camera: bool,
+    pub camera_backend: CameraBackend,
     pub printers: bool,
     pub smartcards: bool,
 }
@@ -255,6 +312,7 @@ impl Default for DeviceSettings {
             drives: DriveSharing::Off,
             shared_folder: String::new(),
             camera: false,
+            camera_backend: CameraBackend::V4l2,
             printers: false,
             smartcards: false,
         }
@@ -268,6 +326,8 @@ pub enum ClientKind {
     /// `sdl-freerdp3`: the actively developed client, native on Wayland.
     #[default]
     Sdl,
+    /// `cloudrdp-engine`: CloudRDPApp's native Wayland + Vulkan engine (experimental).
+    Native,
     /// `xfreerdp3`: the X11 client, with the most complete RemoteApp support.
     X11,
 }
@@ -282,6 +342,32 @@ pub enum VideoBackend {
     Wayland,
     /// Force X11 (XWayland on a Wayland session).
     X11,
+}
+
+/// 2D/3D render backend for the SDL client (`SDL_RENDER_DRIVER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RenderDriver {
+    /// Let SDL choose its default renderer.
+    #[default]
+    Auto,
+    /// Vulkan renderer (often lower CPU/upload overhead than OpenGL on Mesa).
+    Vulkan,
+    /// SDL3 unified GPU renderer (`SDL_GPU`).
+    Gpu,
+    /// Classic OpenGL renderer.
+    OpenGl,
+}
+
+impl RenderDriver {
+    pub fn sdl_value(self) -> Option<&'static str> {
+        match self {
+            RenderDriver::Auto => None,
+            RenderDriver::Vulkan => Some("vulkan"),
+            RenderDriver::Gpu => Some("gpu"),
+            RenderDriver::OpenGl => Some("opengl"),
+        }
+    }
 }
 
 /// How the session host authenticates the user.
@@ -393,6 +479,7 @@ pub struct AdvancedSettings {
     /// Use the X11 client for RemoteApps even when `client` is SDL.
     pub remote_apps_use_x11: bool,
     pub video_backend: VideoBackend,
+    pub render_driver: RenderDriver,
     pub host_auth: HostAuth,
     pub connect_auth: ConnectAuth,
     pub certificates: CertPolicy,
@@ -400,6 +487,9 @@ pub struct AdvancedSettings {
     /// Send every key, including the Super key and Alt+Tab, to the remote.
     pub grab_keyboard: bool,
     pub auto_reconnect: bool,
+    /// Attempt direct UDP 3390 (`MS-RDPEMT`) to AVD session hosts on managed
+    /// networks / VPNs, falling back to the TCP WebSocket gateway if blocked.
+    pub udp_shortpath: bool,
     pub log_level: LogLevel,
     /// Extra FreeRDP arguments, appended last so they win.
     pub extra_args: String,
@@ -411,12 +501,14 @@ impl Default for AdvancedSettings {
             client: ClientKind::Sdl,
             remote_apps_use_x11: true,
             video_backend: VideoBackend::Auto,
+            render_driver: RenderDriver::Auto,
             host_auth: HostAuth::Auto,
             connect_auth: ConnectAuth::Silent,
             certificates: CertPolicy::Ask,
             hotkeys: HotkeyModifier::RightCtrl,
             grab_keyboard: true,
             auto_reconnect: true,
+            udp_shortpath: false,
             log_level: LogLevel::Info,
             extra_args: String::new(),
         }
@@ -498,12 +590,14 @@ mod tests {
         assert_eq!(s.display.connection_bar, ConnectionBar::AutoHide);
         assert_eq!(s.graphics.codec, GraphicsCodec::Avc444);
         assert_eq!(s.graphics.network, NetworkProfile::Auto);
+        assert_eq!(s.graphics.frame_pacing, FramePacing::Auto);
         assert!(s.graphics.font_smoothing && s.graphics.wallpaper);
         assert_eq!(s.audio.playback, AudioPlayback::Local);
         assert_eq!(s.audio.quality, AudioQuality::High);
         assert!(s.audio.microphone);
         assert_eq!(s.advanced.certificates, CertPolicy::Ask);
         assert_eq!(s.advanced.connect_auth, ConnectAuth::Silent);
+        assert_eq!(s.advanced.render_driver, RenderDriver::Auto);
         assert_eq!(s.advanced.hotkeys, HotkeyModifier::RightCtrl);
         assert_eq!(HotkeyModifier::RightCtrl.sdl_mask(), Some(&["KMOD_RCTRL"][..]));
         assert_eq!(HotkeyModifier::RightCtrl.hint(), Some("Right Ctrl"));

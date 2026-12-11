@@ -33,16 +33,37 @@ impl Client {
 pub fn candidate_names(kind: ClientKind) -> &'static [&'static str] {
     match kind {
         ClientKind::Sdl => &["sdl-freerdp3", "sdl3-freerdp", "sdl-freerdp"],
+        ClientKind::Native => &["cloudrdp-engine"],
         ClientKind::X11 => &["xfreerdp3", "xfreerdp"],
     }
 }
 
-/// Find a client: the configured path if set, otherwise search `PATH`.
+/// Find a client: the configured path if set, otherwise an optional private
+/// CloudRDPApp FreeRDP build (`~/.local/lib/cloudrdpapp/freerdp/bin`), next to
+/// the running executable (for `cloudrdp-engine`), then `PATH`.
 pub fn find_binary(kind: ClientKind, configured: &str) -> Option<PathBuf> {
     let configured = configured.trim();
     if !configured.is_empty() {
         let path = PathBuf::from(configured);
         return is_executable(&path).then_some(path);
+    }
+    if kind == ClientKind::Native
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in candidate_names(kind) {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let bundled = crate::paths::bundled_freerdp_bin_dir();
+    for name in candidate_names(kind) {
+        let candidate = bundled.join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
     }
     let path_var = std::env::var_os("PATH")?;
     for name in candidate_names(kind) {
@@ -146,6 +167,14 @@ pub fn explain_log_line(line: &str) -> Option<&'static str> {
         (
             "ERRCONNECT_PRE_CONNECT_FAILED",
             "FreeRDP could not set up the display. Try the window mode, a single monitor, or the X11 video backend.",
+        ),
+        (
+            "ERRCONNECT_POST_CONNECT_FAILED",
+            "FreeRDP failed while initializing a channel or display after connecting (check the log for a missing channel plugin such as rdpecam).",
+        ),
+        (
+            "Failed to load channel",
+            "A requested RDP channel plugin is missing from this FreeRDP build. Rebuild bundled FreeRDP or disable the corresponding redirected device.",
         ),
         (
             "ERRCONNECT_ACCESS_DENIED",
