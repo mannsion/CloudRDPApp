@@ -1,0 +1,471 @@
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -20,12 +20,24 @@
+ #include <limits>
+ #include <sstream>
+ #include <cmath>
++#include <atomic>
++#include <cinttypes>
+ 
+ #include "sdl_window.hpp"
+ #include "sdl_utils.hpp"
+ 
+ #include <freerdp/utils/string.h>
+ 
++namespace
++{
++	/* Rate limit for WARN/INFO lines on per-frame paths: the first 20, then every 1000th. */
++	bool sdl_window_log_due(std::atomic<uint64_t>& counter, uint64_t& count)
++	{
++		count = counter.fetch_add(1) + 1;
++		return (count <= 20) || ((count % 1000) == 0);
++	}
++} // namespace
++
+ static void configureVSync(SDL_Renderer* renderer)
+ {
+ 	if (!renderer)
+@@ -97,6 +109,7 @@
+     : _window(other._window), _renderer(other._renderer), _renderTarget(other._renderTarget),
+       _gdiTexture(other._gdiTexture), _gdiTextureW(other._gdiTextureW),
+       _gdiTextureH(other._gdiTextureH), _directPresent(other._directPresent),
++      _renderTargetStale(other._renderTargetStale), _gdiTextureStale(other._gdiTextureStale),
+       _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
+       _offset_x(other._offset_x), _offset_y(other._offset_y), _monitor(other._monitor)
+ {
+@@ -105,6 +118,8 @@
+ 	other._renderTarget = nullptr;
+ 	other._gdiTexture = nullptr;
+ 	other._directPresent = false;
++	other._renderTargetStale = true;
++	other._gdiTextureStale = false;
+ }
+ 
+ SdlWindow::~SdlWindow()
+@@ -318,8 +333,11 @@
+ 		if (static_cast<int>(tw) == w && static_cast<int>(th) == h)
+ 			return;
+ 		SDL_DestroyTexture(_renderTarget);
++		_renderTarget = nullptr;
+ 	}
+ 
++	/* A new render target holds nothing of the session picture yet. */
++	_renderTargetStale = true;
+ 	_renderTarget =
+ 	    SDL_CreateTexture(_renderer, SDL_PIXELFORMAT_BGRA32, SDL_TEXTUREACCESS_TARGET, w, h);
+ 	if (!_renderTarget)
+@@ -366,13 +384,15 @@
+ 		std::ignore = SDL_SetTextureScaleMode(_gdiTexture, SDL_SCALEMODE_NEAREST);
+ 		if (!wasMissing)
+ 		{
+-			if (rects.empty())
++			if (rects.empty() || _gdiTextureStale)
+ 			{
+ 				if (!SDL_UpdateTexture(_gdiTexture, nullptr, surface->pixels, surface->pitch))
+ 				{
++					_gdiTextureStale = true;
+ 					SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
+ 					return false;
+ 				}
++				_gdiTextureStale = false;
+ 			}
+ 			else
+ 			{
+@@ -384,18 +404,25 @@
+ 			}
+ 		}
+ 		_directPresent = true;
++		/* Presented straight from the GDI texture: the render target misses this update. */
++		_renderTargetStale = true;
+ 		return true;
+ 	}
+ 
+-	const bool wasDirect = _directPresent;
+ 	_directPresent = false;
+ 	bool rc = true;
+ 	/* Unscaled path: the texture is drawn 1:1 into the render target. */
+ 	if (ensureGdiTexture(surface))
+ 		std::ignore = SDL_SetTextureScaleMode(_gdiTexture, SDL_SCALEMODE_NEAREST);
+-	if (rects.empty() || wasDirect)
++	/* Before deciding on a partial draw: a render target recreated for a new window size is
++	 * empty. */
++	ensureRenderTarget();
++	const SDL_Rect full = { 0, 0, surface ? surface->w : 0, surface ? surface->h : 0 };
++	if (rects.empty() || _renderTargetStale || _gdiTextureStale)
+ 	{
+-		rc = drawRect(surface, offset, { 0, 0, surface->w, surface->h });
++		if (!rects.empty())
++			logStaleRedraw("drawRects");
++		rc = drawRect(surface, offset, full);
+ 	}
+ 	else
+ 	{
+@@ -407,7 +434,20 @@
+ 				break;
+ 			}
+ 		}
++		/* The render target was recreated while drawing (window size changed): redo all. */
++		if (rc && _renderTargetStale)
++		{
++			logStaleRedraw("drawRects (recreated)");
++			rc = drawRect(surface, offset, full);
++		}
+ 	}
++	if (rc)
++	{
++		_renderTargetStale = false;
++		_gdiTextureStale = false;
++	}
++	else
++		markDrawFailed("drawRects", rects.size());
+ 	if (_renderer)
+ 		std::ignore = SDL_SetRenderTarget(_renderer, nullptr);
+ 	return rc;
+@@ -440,7 +480,6 @@
+ bool SdlWindow::drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
+                                 const std::vector<SDL_Rect>& rects)
+ {
+-	const bool wasDirect = _directPresent;
+ 	_directPresent = false;
+ 	bool rc = true;
+ 	/* Local scaling (/smart-sizing style) wants filtered scaling. */
+@@ -448,9 +487,13 @@
+ 		std::ignore = SDL_SetTextureScaleMode(
+ 		    _gdiTexture, ((scale.x == 1.0f) && (scale.y == 1.0f)) ? SDL_SCALEMODE_NEAREST
+ 		                                                          : SDL_SCALEMODE_LINEAR);
+-	if (rects.empty() || wasDirect)
++	ensureRenderTarget();
++	const SDL_Rect full = { 0, 0, surface ? surface->w : 0, surface ? surface->h : 0 };
++	if (rects.empty() || _renderTargetStale || _gdiTextureStale)
+ 	{
+-		rc = drawScaledRect(surface, scale, { 0, 0, surface->w, surface->h });
++		if (!rects.empty())
++			logStaleRedraw("drawScaledRects");
++		rc = drawScaledRect(surface, scale, full);
+ 	}
+ 	else
+ 	{
+@@ -477,18 +520,78 @@
+ 				}
+ 			}
+ 		}
++		if (rc && _renderTargetStale)
++		{
++			logStaleRedraw("drawScaledRects (recreated)");
++			rc = drawScaledRect(surface, scale, full);
++		}
+ 	}
++	if (rc)
++	{
++		_renderTargetStale = false;
++		_gdiTextureStale = false;
++	}
++	else
++		markDrawFailed("drawScaledRects", rects.size());
+ 	if (_renderer)
+ 		std::ignore = SDL_SetRenderTarget(_renderer, nullptr);
+ 	return rc;
+ }
+ 
++void SdlWindow::logStaleRedraw(const char* where)
++{
++	static std::atomic<uint64_t> counter{ 0 };
++	uint64_t n = 0;
++	if (sdl_window_log_due(counter, n))
++		SDL_LogInfo(SDL_LOG_CATEGORY_RENDER,
++		            "%s: render target stale (rt=%d, tex=%d), full redraw instead of dirty rects "
++		            "[#%" PRIu64 "]",
++		            where, _renderTargetStale ? 1 : 0, _gdiTextureStale ? 1 : 0, n);
++}
++
++void SdlWindow::markDrawFailed(const char* where, size_t nrects)
++{
++	/* Some dirty rects may be missing in the texture and/or render target: the next draw has
++	 * to be a full one, otherwise those areas keep their old content until they change again. */
++	_renderTargetStale = true;
++	_gdiTextureStale = true;
++	static std::atomic<uint64_t> counter{ 0 };
++	uint64_t n = 0;
++	if (sdl_window_log_due(counter, n))
++		SDL_LogWarn(SDL_LOG_CATEGORY_RENDER,
++		            "%s: drawing %" PRIuz " dirty rect(s) failed (%s), next draw is a full redraw "
++		            "[#%" PRIu64 "]",
++		            where, nrects, SDL_GetError(), n);
++}
++
++void SdlWindow::invalidateRenderTarget(bool deviceLost)
++{
++	if (deviceLost)
++	{
++		/* All textures of the renderer are gone: recreate them on the next draw. */
++		if (_gdiTexture)
++			SDL_DestroyTexture(_gdiTexture);
++		_gdiTexture = nullptr;
++		_gdiTextureW = 0;
++		_gdiTextureH = 0;
++		if (_renderTarget)
++			SDL_DestroyTexture(_renderTarget);
++		_renderTarget = nullptr;
++	}
++	/* Both may miss updates: re-upload and redraw the whole surface on the next draw. */
++	_gdiTextureStale = true;
++	_directPresent = false;
++	_renderTargetStale = true;
++}
++
+ bool SdlWindow::fill(Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+ {
+ 	_directPresent = false;
+ 	if (_renderer)
+ 	{
+ 		ensureRenderTarget();
++		/* Solid color now: only a full draw brings the session picture back. */
++		_renderTargetStale = true;
+ 		if (!SDL_SetRenderTarget(_renderer, _renderTarget))
+ 			return false;
+ 		const bool rc = SDL_SetRenderDrawColor(_renderer, r, g, b, a) && SDL_RenderClear(_renderer);
+@@ -701,6 +804,7 @@
+ 	}
+ 	_gdiTextureW = surface->w;
+ 	_gdiTextureH = surface->h;
++	_gdiTextureStale = false;
+ 	return true;
+ }
+ 
+@@ -723,13 +827,25 @@
+ 	const SDL_Rect bounds = { 0, 0, surface->w, surface->h };
+ 	SDL_Rect clipped = {};
+ 	if (!SDL_GetRectIntersection(&srcRect, &bounds, &clipped))
+-		return true; /* nothing visible */
++	{
++		/* A dirty rect entirely outside the surface: nothing to upload, but it means the
++		 * painting side reported an area this window never shows. */
++		static std::atomic<uint64_t> counter{ 0 };
++		uint64_t n = 0;
++		if ((srcRect.w > 0) && (srcRect.h > 0) && sdl_window_log_due(counter, n))
++			SDL_LogWarn(SDL_LOG_CATEGORY_RENDER,
++			            "upload: dirty rect %dx%d@%d,%d outside surface %dx%d dropped [#%" PRIu64
++			            "]",
++			            srcRect.w, srcRect.h, srcRect.x, srcRect.y, surface->w, surface->h, n);
++		return true;
++	}
+ 	const auto* details = SDL_GetPixelFormatDetails(surface->format);
+ 	const int bpp = details ? details->bytes_per_pixel : 4;
+ 	const auto* pixels = static_cast<const uint8_t*>(surface->pixels) +
+ 	                     (1ll * clipped.y * surface->pitch) + (1ll * clipped.x * bpp);
+ 	if (!SDL_UpdateTexture(_gdiTexture, &clipped, pixels, surface->pitch))
+ 	{
++		_gdiTextureStale = true;
+ 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
+ 		return false;
+ 	}
+@@ -832,6 +948,8 @@
+ 	std::ignore = SDL_SetRenderClipRect(_renderer, &clip);
+ 	std::ignore = SDL_RenderTexture(_renderer, _gdiTexture, nullptr, &fdst);
+ 	std::ignore = SDL_SetRenderClipRect(_renderer, nullptr);
++	/* Cleared, translucent fill and a border: not the plain session picture any more. */
++	_renderTargetStale = true;
+ 
+ 	/* Dashed border indicating pending resize target. */
+ 	if (dashedBorder)
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -95,6 +95,10 @@
+ 	                      const SDL_Rect& inset = { 0, 0, 0, 0 }, bool fillRevealed = true,
+ 	                      bool dashedBorder = true);
+ 	void updateSurface();
++	/* The render target (and with deviceLost also the GDI texture) no longer holds the
++	 * current picture, e.g. after SDL_EVENT_RENDER_TARGETS_RESET / SDL_EVENT_RENDER_DEVICE_RESET:
++	 * the next draw uploads/draws the whole surface. */
++	void invalidateRenderTarget(bool deviceLost = false);
+ 
+   protected:
+ 	SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect, Uint32 flags);
+@@ -122,6 +126,8 @@
+   private:
+ 	void ensureRenderTarget();
+ 	bool ensureGdiTexture(SDL_Surface* surface);
++	void logStaleRedraw(const char* where);
++	void markDrawFailed(const char* where, size_t nrects);
+ 
+ 	SDL_Window* _window = nullptr;
+ 	SDL_Renderer* _renderer = nullptr;
+@@ -130,6 +136,14 @@
+ 	int _gdiTextureW = 0;
+ 	int _gdiTextureH = 0;
+ 	bool _directPresent = false;
++	/* TRUE while _renderTarget does not hold the complete current picture: never drawn, just
++	 * (re)created or cleared, filled, painted with a resize frame, skipped by direct presents,
++	 * or a draw into it failed half way. Only a draw of the whole surface into the render
++	 * target clears it, every draw while it is set is a full draw. Dirty-rect drawing into a
++	 * stale render target would keep old content (ghost windows) where nothing changed. */
++	bool _renderTargetStale = true;
++	/* TRUE while _gdiTexture misses some rect of the surface (an upload failed). */
++	bool _gdiTextureStale = false;
+ 	int _initialW = 0;
+ 	int _initialH = 0;
+ 	SDL_DisplayID _displayID = 0;
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -717,7 +717,22 @@
+ 
+ 	WINPR_ASSERT(hwnd->invalid);
+ 	if (gdi->suppressOutput || hwnd->invalid->null)
++	{
++		if (gdi->suppressOutput && (hwnd->ninvalid > 0))
++		{
++			/* Painted into the primary buffer but never shown: the windows are hidden and the
++			 * server was asked to stop. Make the next draw a full one. */
++			sdl->_primaryDirtyWhileSuppressed = true;
++			static std::atomic<uint64_t> dropped{ 0 };
++			const auto n = dropped.fetch_add(1) + 1;
++			if ((n <= 20) || ((n % 1000) == 0))
++				WLog_Print(sdl->getWLog(), WLOG_WARN,
++				           "endPaint: %" PRId32 " dirty rect(s) not queued, output suppressed "
++				           "[#%" PRIu64 "]",
++				           hwnd->ninvalid, n);
++		}
+ 		return TRUE;
++	}
+ 
+ 	const INT32 ninvalid = hwnd->ninvalid;
+ 	const GDI_RGN* cinvalid = hwnd->cinvalid;
+@@ -1119,13 +1134,22 @@
+ 	 * blocked in BeginPaint meanwhile), released before the (possibly VSync blocking)
+ 	 * present. */
+ 	std::unique_lock lock(_critical);
+-	if (!isConnected())
+-		return true;
+-
+ 	auto gdi = context()->gdi;
+ 	auto surface = _primary.get();
+-	if (!gdi || !surface)
++	if (!isConnected() || !gdi || !surface)
++	{
++		/* The dirty rects are lost: the window content stays stale until the whole surface
++		 * is drawn again (the render target is marked so, see SdlWindow). */
++		window.invalidateRenderTarget();
++		static std::atomic<uint64_t> dropped{ 0 };
++		const auto n = dropped.fetch_add(1) + 1;
++		if (!rects.empty() && ((n <= 20) || ((n % 1000) == 0)))
++			WLog_Print(getWLog(), WLOG_WARN,
++			           "drawToWindow: %" PRIuz " dirty rect(s) dropped (connected=%d, gdi=%d, "
++			           "primary=%d) [#%" PRIu64 "]",
++			           rects.size(), isConnected() ? 1 : 0, gdi ? 1 : 0, surface ? 1 : 0, n);
+ 		return true;
++	}
+ 
+ 	auto size = window.rect();
+ 
+@@ -1883,6 +1907,26 @@
+ 	{
+ 		case SDL_EVENT_RENDER_TARGETS_RESET:
+ 		case SDL_EVENT_RENDER_DEVICE_RESET:
++		{
++			/* The render target content (device reset: every texture) is gone. Asking the
++			 * server for a redraw (SuppressOutput allow) is a no-op unless output was
++			 * suppressed, so repaint the whole surface locally. */
++			const bool deviceLost = (ev.type == SDL_EVENT_RENDER_DEVICE_RESET);
++			WLog_Print(getWLog(), WLOG_WARN, "%s: repainting the whole session locally",
++			           sdl::utils::toString(ev.type).c_str());
++			for (auto& window : _windows)
++				window.second.invalidateRenderTarget(deviceLost);
++			if (isConnected() && !_rail.enabled())
++			{
++				for (auto& window : _windows)
++				{
++					if (!drawToWindow(window.second))
++						WLog_Print(getWLog(), WLOG_WARN, "full repaint after %s failed",
++						           sdl::utils::toString(ev.type).c_str());
++				}
++			}
++			return redraw();
++		}
+ 		case SDL_EVENT_WILL_ENTER_FOREGROUND:
+ 			return redraw();
+ 		default:
+@@ -2067,6 +2111,12 @@
+ 		}
+ 	}
+ 
++	if (_primaryDirtyWhileSuppressed.exchange(false))
++	{
++		for (auto& window : _windows)
++			window.second.invalidateRenderTarget();
++	}
++
+ 	if (rects.empty() && !firstShow)
+ 		return true;
+ 
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -255,6 +255,8 @@
+ 	 * painting thread touches _paintDepth (under _critical). */
+ 	std::atomic<std::thread::id> _paintOwner{};
+ 	int _paintDepth = 0;
++	/* EndPaint skipped queuing dirty rects (output suppressed): the next draw is a full one. */
++	std::atomic<bool> _primaryDirtyWhileSuppressed{ false };
+ 	void paintLock();
+ 	void paintUnlock();
+ 
+--- a/libfreerdp/codec/progressive.c
++++ b/libfreerdp/codec/progressive.c
+@@ -24,6 +24,7 @@
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
+ #include <winpr/crt.h>
++#include <winpr/interlocked.h>
+ #include <winpr/print.h>
+ #include <winpr/bitstream.h>
+ 
+@@ -305,6 +306,13 @@
+  * be processed, the following blocks can still be parsed. */
+ #define PROGRESSIVE_BLOCK_SKIPPED (-2)
+ 
++/* Rate limit for WARN lines on per-tile paths: the first 20, then every 1000th. */
++static BOOL progressive_log_due(volatile LONG* counter, LONG* count)
++{
++	*count = InterlockedIncrement(counter);
++	return (*count <= 20) || ((*count % 1000) == 0);
++}
++
+ static inline BOOL progressive_set_surface_data(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+                                                 UINT16 surfaceId,
+                                                 PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT pData)
+@@ -583,10 +591,14 @@
+ 		 * context deleted, or the previous pass failed to decode) the bit positions, sign map
+ 		 * and coefficients it is coded against are unknown: decoding it would produce garbage.
+ 		 * Skip it and keep what is on screen until the next TILE_FIRST/TILE_SIMPLE. */
+-		WLog_Print(progressive->log, WLOG_WARN,
+-		           "Ignoring progressive upgrade for tile (%" PRIu16 ", %" PRIu16
+-		           ") without valid codec context state (ctx=%" PRIu32 ")",
+-		           tile->xIdx, tile->yIdx, codec->id);
++		static volatile LONG skipped = 0;
++		LONG n = 0;
++		if (progressive_log_due(&skipped, &n))
++			WLog_Print(progressive->log, WLOG_WARN,
++			           "Ignoring progressive upgrade for tile (%" PRIu16 ", %" PRIu16
++			           ") without valid codec context state (ctx=%" PRIu32 ", %s) [#%" PRId32 "]",
++			           tile->xIdx, tile->yIdx, codec->id, t ? "previous pass failed" : "no first pass",
++			           n);
+ 		return TRUE;
+ 	}
+ 
+@@ -2722,7 +2734,17 @@
+ 		/* A tile whose decode failed (or that depends on a failed pass) holds stale or never
+ 		 * initialised pixels (0xFF, or mid-gray from zero coefficients): never blit it. */
+ 		if (!tile->valid)
++		{
++			static volatile LONG skipped = 0;
++			LONG n = 0;
++			if (progressive_log_due(&skipped, &n))
++				WLog_Print(progressive->log, WLOG_WARN,
++				           "tile (%" PRIu16 ", %" PRIu16 ") of surface %" PRIu16
++				           " not blitted: its decode failed, the area keeps its previous "
++				           "content [#%" PRId32 "]",
++				           tile->xIdx, tile->yIdx, surface->id, n);
+ 			continue;
++		}
+ 
+ 		const UINT32 dl = nXDst + tile->x;
+ 		if (dl > UINT16_MAX - 64)

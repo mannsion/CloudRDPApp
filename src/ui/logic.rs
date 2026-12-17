@@ -181,6 +181,57 @@ fn ensure_sentence(text: &str) -> String {
     out
 }
 
+/// Longest a log line waits before it is passed to the GTK thread.
+pub const LOG_BATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+/// A batch this large is passed on at once.
+pub const LOG_BATCH_MAX_LINES: usize = 500;
+
+/// What to do after [`LogBatch::push`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum BatchAction {
+    /// Nothing yet: a flush is already scheduled.
+    Wait,
+    /// First line of a new batch: schedule a flush in [`LOG_BATCH_INTERVAL`].
+    Schedule,
+    /// The batch is full: send these lines now.
+    Send(Vec<String>),
+}
+
+/// Collects one session's log lines so the GTK thread gets one message per
+/// batch rather than one per line. Lines and other events keep their order
+/// as long as the owner calls [`LogBatch::take`] before sending anything else.
+#[derive(Debug, Default)]
+pub struct LogBatch {
+    lines: Vec<String>,
+    scheduled: bool,
+}
+
+impl LogBatch {
+    pub fn push(&mut self, line: String) -> BatchAction {
+        self.lines.push(line);
+        if self.lines.len() >= LOG_BATCH_MAX_LINES {
+            // A scheduled flush stays scheduled and picks up what follows.
+            BatchAction::Send(std::mem::take(&mut self.lines))
+        } else if !self.scheduled {
+            self.scheduled = true;
+            BatchAction::Schedule
+        } else {
+            BatchAction::Wait
+        }
+    }
+
+    /// The lines collected so far (for a non-log event that must follow them).
+    pub fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.lines)
+    }
+
+    /// The scheduled flush is due: the lines collected so far.
+    pub fn flush_due(&mut self) -> Vec<String> {
+        self.scheduled = false;
+        self.take()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +354,33 @@ mod tests {
         );
         let two = warnings_text(&["a.".into(), "b".into()]).unwrap();
         assert_eq!(two, "2 workspaces could not be loaded. A. B.");
+    }
+
+    #[test]
+    fn log_batches_schedule_once_and_flush_when_full() {
+        let mut batch = LogBatch::default();
+        assert_eq!(batch.push("a".into()), BatchAction::Schedule);
+        assert_eq!(batch.push("b".into()), BatchAction::Wait);
+        assert_eq!(batch.flush_due(), ["a", "b"]);
+        assert!(batch.flush_due().is_empty());
+
+        // The next line after a flush schedules again.
+        assert_eq!(batch.push("c".into()), BatchAction::Schedule);
+        assert_eq!(batch.take(), ["c"]);
+        // `take` leaves the scheduled flush in place.
+        assert_eq!(batch.push("d".into()), BatchAction::Wait);
+        assert_eq!(batch.flush_due(), ["d"]);
+
+        for i in 0..LOG_BATCH_MAX_LINES - 1 {
+            assert!(!matches!(batch.push(i.to_string()), BatchAction::Send(_)));
+        }
+        match batch.push("last".into()) {
+            BatchAction::Send(lines) => {
+                assert_eq!(lines.len(), LOG_BATCH_MAX_LINES);
+                assert_eq!(lines.last().unwrap(), "last");
+            }
+            other => panic!("expected a full batch, got {other:?}"),
+        }
+        assert!(batch.flush_due().is_empty());
     }
 }

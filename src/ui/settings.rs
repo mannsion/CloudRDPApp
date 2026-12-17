@@ -60,7 +60,7 @@ const CODECS: &[(GraphicsCodec, &str)] = &[
 ];
 const FRAME_PACING: &[(FramePacing, &str)] = &[
     (FramePacing::Auto, "Automatic"),
-    (FramePacing::Unthrottled, "Low latency (no frame ack)"),
+    (FramePacing::Unthrottled, "Low latency (no VSync)"),
 ];
 const NETWORKS: &[(NetworkProfile, &str)] = &[
     (NetworkProfile::Auto, "Detect automatically"),
@@ -371,7 +371,7 @@ fn display_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage 
     let split_row = rows.combo(
         &display,
         "Split ultrawide monitor",
-        "Present one wide display as seamless side-by-side Windows monitors inside a single window. Helps Windows Snap on 49–57″ monitors and keeps each virtual monitor within the 4096 px H.264 encoder limit.",
+        "Present one wide display as seamless side-by-side Windows monitors inside a single window. Automatic (the default) splits monitors wider than 4096 px, so each half stays within the H.264 limit and is decoded separately.",
         ULTRAWIDE_SPLIT,
         |s| s.display.ultrawide_split,
         |s, v| s.display.ultrawide_split = v,
@@ -396,7 +396,7 @@ fn display_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage 
     rows.combo(
         &display,
         "Connection bar",
-        "Floating menu at the top of the remote desktop to switch back, view logs, or disconnect. Auto-hide reveals when hovering the top-center edge (Wayland overlay requires gtk4-layer-shell on SDL; built-in on X11).",
+        "Floating menu at the top of the remote desktop to switch back, view logs, or disconnect. Auto-hide shows it for 3 s, then hides it completely so full screen stays fast; show it again from the desktop's card menu. Needs gtk4-layer-shell with the SDL client; built in on X11.",
         CONNECTION_BAR,
         |s| s.display.connection_bar,
         |s, v| s.display.connection_bar = v,
@@ -472,7 +472,7 @@ fn graphics_page(rows: &Rows) -> adw::PreferencesPage {
     rows.combo(
         &quality,
         "Frame pacing",
-        "Automatic acknowledges every frame for flow control. Low latency suspends per-frame acks so scrolling and dragging don't wait on every network round trip (best on fast links).",
+        "Automatic waits for the display's refresh (VSync). Low latency presents each frame as soon as it is decoded, which can tear. Frame acknowledgements stay on either way.",
         FRAME_PACING,
         |s| s.graphics.frame_pacing,
         |s, v| s.graphics.frame_pacing = v,
@@ -683,16 +683,23 @@ fn advanced_page(rows: &Rows, context: &SettingsContext) -> adw::PreferencesPage
     rows.switch(
         &connection,
         "Try AVD UDP Shortpath (managed networks)",
-        "Probes direct UDP 3390 to the AVD session host when connected over a corporate VPN or ExpressRoute. Falls back cleanly to TCP WebSocket in 4 s if unreachable.",
+        "Only over a corporate VPN or ExpressRoute: probes direct UDP 3390 to the session host. Over the internet it cannot connect and only delays the start.",
         |s| s.advanced.udp_shortpath,
         |s, v| s.advanced.udp_shortpath = v,
+    );
+    rows.switch(
+        &connection,
+        "Suspend frame acknowledgements (expert)",
+        "Turns off the host's graphics flow control. The host can then flood the connection, which makes large screens stutter. Leave off.",
+        |s| s.advanced.suspend_frame_ack,
+        |s, v| s.advanced.suspend_frame_ack = v,
     );
 
     let troubleshooting = group(&page, "Troubleshooting", "");
     rows.combo(
         &troubleshooting,
         "Log detail",
-        "Debug and Trace logs can contain sign-in tokens. Do not share them without checking.",
+        "Debug and Trace slow the session and write very large log files; they can also contain sign-in tokens. Use them only while troubleshooting.",
         LOG_LEVELS,
         |s| s.advanced.log_level,
         |s, v| s.advanced.log_level = v,

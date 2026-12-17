@@ -222,13 +222,20 @@ pub fn build(input: LaunchInput<'_>) -> Result<LaunchPlan, String> {
     match gfx_arg {
         Some(base) => {
             let mut value = base.to_owned();
-            if settings.graphics.frame_pacing == FramePacing::Unthrottled {
+            if settings.advanced.suspend_frame_ack {
+                // Expert only: without acks the server has no flow control and
+                // can flood the connection, which hurts most at high resolutions.
                 value.push_str(",frame-ack:off");
             }
             args.push(value);
             // Ignored by stock FreeRDP; activates RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU
             // on CloudRDPApp's patched FreeRDP build for adaptive server encoding.
             env.push(("FREERDP_GFX_QOE_ACK".into(), "1".into()));
+            if matches!(settings.graphics.codec, GraphicsCodec::Avc444 | GraphicsCodec::Avc420) {
+                // Ignored by stock FreeRDP; the patched build enables VA-API
+                // H.264 decoding with it, without needing /gdi:hw.
+                env.push(("FREERDP_H264_HWACCEL".into(), "1".into()));
+            }
         }
         None => args.push("-gfx".into()),
     }
@@ -265,7 +272,10 @@ pub fn build(input: LaunchInput<'_>) -> Result<LaunchPlan, String> {
         AudioPlayback::Off => args.push("/audio-mode:2".into()),
     }
     if audio.microphone {
-        args.push(format!("/microphone:sys:{backend}"));
+        // Prefer uncompressed PCM (WAVE_FORMAT_PCM = 1) over AAC-LC so microphone
+        // capture avoids AAC frame-buffering delay, double lossy transcoding in
+        // remote call apps, and Windows dynamic bitrate thrashing.
+        args.push(format!("/microphone:sys:{backend},format:1"));
     }
 
     // --- local devices -----------------------------------------------------
@@ -347,6 +357,7 @@ pub fn build(input: LaunchInput<'_>) -> Result<LaunchPlan, String> {
         if settings.graphics.frame_pacing == FramePacing::Unthrottled {
             // Disables blocking VSync stalls on CloudRDPApp's patched SDL3 client
             // and selects low-latency MAILBOX/IMMEDIATE pacing in cloudrdp-engine.
+            // Frame acknowledgements stay on (`advanced.suspend_frame_ack`).
             env.push(("FREERDP_SDL_VSYNC".into(), "0".into()));
         }
         if !remote_app
@@ -452,7 +463,7 @@ mod tests {
             "+wallpaper",
             "/sound:sys:pulse,quality:high",
             "/audio-mode:0",
-            "/microphone:sys:pulse",
+            "/microphone:sys:pulse,format:1",
             "+clipboard",
             "+grab-keyboard",
             "+auto-reconnect",
@@ -472,7 +483,15 @@ mod tests {
         assert_eq!(plan.rdp.get_int("keyboardhook"), Some(1));
         // Routing properties are untouched.
         assert_eq!(plan.rdp.get("loadbalanceinfo"), Some("mth://localhost/11111111-2222/33333333-4444"));
-        assert_eq!(plan.env, vec![("FREERDP_GFX_QOE_ACK".to_owned(), "1".to_owned())]);
+        assert_eq!(
+            plan.env,
+            vec![
+                ("FREERDP_GFX_QOE_ACK".to_owned(), "1".to_owned()),
+                ("FREERDP_H264_HWACCEL".to_owned(), "1".to_owned()),
+            ]
+        );
+        // Frame acks stay on and VSync is untouched by default.
+        assert!(!plan.args.iter().any(|a| a.contains("frame-ack")));
     }
 
     #[test]
@@ -613,7 +632,7 @@ mod tests {
         settings.advanced.hotkeys = HotkeyModifier::Disabled;
         let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
         for expected in [
-            "/gfx:AVC420:on,RFX:on,small-cache:off,frame-ack:off",
+            "/gfx:AVC420:on,RFX:on,small-cache:off",
             "/network:lan",
             "-wallpaper",
             "+video",
@@ -634,17 +653,50 @@ mod tests {
             plan.env,
             vec![
                 ("FREERDP_GFX_QOE_ACK".to_owned(), "1".to_owned()),
+                ("FREERDP_H264_HWACCEL".to_owned(), "1".to_owned()),
                 ("SDL_VIDEODRIVER".to_owned(), "x11".to_owned()),
                 ("SDL_RENDER_DRIVER".to_owned(), "vulkan".to_owned()),
                 ("FREERDP_SDL_VSYNC".to_owned(), "0".to_owned()),
             ]
         );
+        // Low-latency pacing no longer suspends frame acknowledgements.
+        assert!(!plan.args.iter().any(|a| a.contains("frame-ack")));
 
         settings.audio.playback = AudioPlayback::Off;
         settings.graphics.codec = GraphicsCodec::Legacy;
         let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
         assert!(has(&plan, "/audio-mode:2") && has(&plan, "-gfx"));
         assert!(!plan.args.iter().any(|a| a.starts_with("/sound")));
+    }
+
+    #[test]
+    fn frame_ack_suspension_is_separate_from_pacing() {
+        let mut settings = ConnectionSettings::default();
+        settings.advanced.suspend_frame_ack = true;
+        let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+        assert!(has(&plan, "/gfx:AVC444:on,AVC420:on,RFX:on,small-cache:off,frame-ack:off"));
+        assert!(!plan.env.iter().any(|(k, _)| k == "FREERDP_SDL_VSYNC"));
+
+        // Without GFX there is nothing to acknowledge.
+        settings.graphics.codec = GraphicsCodec::Legacy;
+        let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+        assert!(has(&plan, "-gfx") && !plan.args.iter().any(|a| a.contains("frame-ack")));
+    }
+
+    #[test]
+    fn h264_hardware_decoding_follows_the_codec() {
+        let mut settings = ConnectionSettings::default();
+        let hwaccel = |plan: &LaunchPlan| plan.env.contains(&("FREERDP_H264_HWACCEL".to_owned(), "1".to_owned()));
+        for (codec, expected) in [
+            (GraphicsCodec::Avc444, true),
+            (GraphicsCodec::Avc420, true),
+            (GraphicsCodec::Progressive, false),
+            (GraphicsCodec::Legacy, false),
+        ] {
+            settings.graphics.codec = codec;
+            let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+            assert_eq!(hwaccel(&plan), expected, "{codec:?}");
+        }
     }
 
     #[test]
@@ -717,6 +769,13 @@ mod tests {
         // Disabled when true multi-monitor is enabled.
         settings.display.multi_monitor = true;
         let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+        assert!(!plan.env.iter().any(|(k, _)| k == "FREERDP_SDL_SPLIT_MONITORS"));
+
+        // Off: one monitor, no dynamic resolution in full screen.
+        settings.display.multi_monitor = false;
+        settings.display.ultrawide_split = UltrawideSplit::Off;
+        let plan = build(input(&settings, SAMPLE_AVD_RDP)).unwrap();
+        assert!(!has(&plan, "/dynamic-resolution"));
         assert!(!plan.env.iter().any(|(k, _)| k == "FREERDP_SDL_SPLIT_MONITORS"));
     }
 

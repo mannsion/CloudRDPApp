@@ -20,14 +20,6 @@ pub const CSS: &str = r#"
 .signin-error { margin-top: 6px; }
 
 .session-bar-window { background: transparent; }
-.session-bar-handle {
-    background-color: alpha(#ffffff, 0.35);
-    border: 1px solid alpha(#000000, 0.35);
-    border-top: none;
-    border-radius: 0 0 6px 6px;
-    min-width: 140px;
-    min-height: 6px;
-}
 .session-bar-pill {
     background-color: alpha(#1c1c20, 0.92);
     color: #ffffff;

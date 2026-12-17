@@ -1,6 +1,7 @@
 //! Locating FreeRDP and interpreting what it reports.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::config::ClientKind;
 use crate::consts::MIN_FREERDP_VERSION;
@@ -82,17 +83,48 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
-/// Find a client and ask it for its version. Blocks briefly.
+/// How long `--version` may take before the client is reported without a version.
+const VERSION_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Find a client and ask it for its version. Blocks for at most
+/// [`VERSION_DEADLINE`].
 pub fn detect(kind: ClientKind, configured: &str) -> Option<Client> {
     let path = find_binary(kind, configured)?;
-    let version = std::process::Command::new(&path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .and_then(|out| parse_version(&String::from_utf8_lossy(&out.stdout)));
+    let version = version_output(&path, VERSION_DEADLINE).and_then(|out| parse_version(&out));
     Some(Client { kind, path, version })
+}
+
+/// Run `<program> --version` and return its standard output, or `None` if it
+/// cannot start, does not finish within `deadline` (it is then killed), or
+/// prints nothing.
+fn version_output(program: &Path, deadline: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    // The process has exited, so its output is complete.
+    let mut out = Vec::new();
+    child.stdout.take()?.take(64 * 1024).read_to_end(&mut out).ok()?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Parse `This is FreeRDP version 3.33.1 (65bcca1913)`.
@@ -250,6 +282,33 @@ mod tests {
         assert_eq!(explain_log_line("[INFO] all good"), None);
         assert!(is_connected_marker("[INFO][com.freerdp.gdi] - [gdi_init_ex]: Local framebuffer format  PIXEL_FORMAT_BGRX32"));
         assert!(!is_connected_marker("[INFO] connecting"));
+    }
+
+    fn script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cloudrdpapp-detect-{}", crate::util::random_token(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn detect_reads_the_version() {
+        let (dir, path) = script("sdl-freerdp3", "echo 'This is FreeRDP version 3.33.1 (abc)'");
+        let client = detect(ClientKind::Sdl, path.to_str().unwrap()).unwrap();
+        assert_eq!(client.version, Some((3, 33, 1)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detect_gives_up_on_a_hanging_client() {
+        let (dir, path) = script("sdl-freerdp3", "exec sleep 30");
+        let start = Instant::now();
+        assert_eq!(version_output(&path, Duration::from_millis(300)), None);
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

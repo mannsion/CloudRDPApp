@@ -1,0 +1,1386 @@
+diff --git a/include/freerdp/codec/progressive.h b/include/freerdp/codec/progressive.h
+index 57e4967..75061c4 100644
+--- a/include/freerdp/codec/progressive.h
++++ b/include/freerdp/codec/progressive.h
+@@ -73,6 +73,21 @@ extern "C"
+ 	                                         REGION16* WINPR_RESTRICT invalidRegion,
+ 	                                         UINT16 surfaceId, UINT32 frameId);
+ 
++	/** @brief decompress a progressive bitstream for a specific RDPGFX codec context
++	 *
++	 *  Same as \ref progressive_decompress but tracks the per-pass progressive upgrade state
++	 *  ([MS-RDPEGFX] 3.3.1.1 codec context) per (surfaceId, codecContextId), while the
++	 *  sub-band diffing tile state (DecDwtQ) stays per surfaceId.
++	 */
++	WINPR_ATTR_NODISCARD
++	FREERDP_API INT32 progressive_decompress_ex(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++	                                            const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
++	                                            BYTE* WINPR_RESTRICT pDstData, UINT32 DstFormat,
++	                                            UINT32 nDstStep, UINT32 nXDst, UINT32 nYDst,
++	                                            REGION16* WINPR_RESTRICT invalidRegion,
++	                                            UINT16 surfaceId, UINT32 codecContextId,
++	                                            UINT32 frameId);
++
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_API INT32
+ 	progressive_create_surface_context(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+@@ -82,6 +97,16 @@ extern "C"
+ 	progressive_delete_surface_context(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 	                                   UINT16 surfaceId);
+ 
++	/** @brief Drop the progressive codec context (per-pass upgrade state) of a surface.
++	 *
++	 *  Called for RDPGFX DeleteEncodingContext. The sub-band diffing tile state of the surface
++	 *  is kept, only \ref progressive_delete_surface_context or \ref progressive_context_reset
++	 *  release it.
++	 */
++	FREERDP_API int
++	progressive_delete_codec_context(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++	                                 UINT16 surfaceId, UINT32 codecContextId);
++
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_API BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive);
+ 
+diff --git a/libfreerdp/codec/progressive.c b/libfreerdp/codec/progressive.c
+index 37bb95c..6a400b7 100644
+--- a/libfreerdp/codec/progressive.c
++++ b/libfreerdp/codec/progressive.c
+@@ -296,6 +296,8 @@ progressive_rfx_quant_cmp_equal(const RFX_COMPONENT_CODEC_QUANT* WINPR_RESTRICT
+ 	return TRUE;
+ }
+ 
++#define PROGRESSIVE_TILE_BUFFER_SIZE (3ULL * (8192ULL + 32ULL))
++
+ static inline BOOL progressive_set_surface_data(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+                                                 UINT16 surfaceId,
+                                                 PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT pData)
+@@ -321,6 +323,11 @@ progressive_get_surface_data(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, UI
+ 	return HashTable_GetItemValue(progressive->SurfaceContexts, key);
+ }
+ 
++static inline void* progressive_codec_context_key(UINT32 codecContextId)
++{
++	return (void*)(((ULONG_PTR)codecContextId) + 1);
++}
++
+ static void progressive_tile_free(RFX_PROGRESSIVE_TILE* WINPR_RESTRICT tile)
+ {
+ 	if (tile)
+@@ -332,6 +339,43 @@ static void progressive_tile_free(RFX_PROGRESSIVE_TILE* WINPR_RESTRICT tile)
+ 	}
+ }
+ 
++static void progressive_codec_context_free(void* ptr)
++{
++	PROGRESSIVE_CODEC_CONTEXT* codec = ptr;
++
++	if (!codec)
++		return;
++
++	if (codec->tiles)
++	{
++		for (size_t index = 0; index < codec->tilesSize; index++)
++			progressive_tile_free(codec->tiles[index]);
++	}
++
++	winpr_aligned_free((void*)codec->tiles);
++	winpr_aligned_free(codec);
++}
++
++static PROGRESSIVE_CODEC_CONTEXT* progressive_codec_context_new(UINT32 codecContextId,
++                                                                UINT32 gridSize)
++{
++	PROGRESSIVE_CODEC_CONTEXT* codec =
++	    (PROGRESSIVE_CODEC_CONTEXT*)winpr_aligned_calloc(1, sizeof(PROGRESSIVE_CODEC_CONTEXT), 32);
++	if (!codec)
++		return nullptr;
++
++	codec->id = codecContextId;
++	codec->tilesSize = gridSize;
++	codec->tiles =
++	    (RFX_PROGRESSIVE_TILE**)winpr_aligned_calloc(gridSize, sizeof(RFX_PROGRESSIVE_TILE*), 32);
++	if (!codec->tiles)
++	{
++		progressive_codec_context_free(codec);
++		return nullptr;
++	}
++	return codec;
++}
++
+ static void progressive_surface_context_free(void* ptr)
+ {
+ 	PROGRESSIVE_SURFACE_CONTEXT* surface = ptr;
+@@ -339,17 +383,15 @@ static void progressive_surface_context_free(void* ptr)
+ 	if (!surface)
+ 		return;
+ 
+-	if (surface->tiles)
++	HashTable_Free(surface->codecContexts);
++
++	if (surface->subbandTiles)
+ 	{
+-		for (size_t index = 0; index < surface->tilesSize; index++)
+-		{
+-			RFX_PROGRESSIVE_TILE* tile = surface->tiles[index];
+-			progressive_tile_free(tile);
+-		}
++		for (size_t index = 0; index < surface->gridSize; index++)
++			winpr_aligned_free(surface->subbandTiles[index]);
+ 	}
+ 
+-	winpr_aligned_free((void*)surface->tiles);
+-	winpr_aligned_free(surface->updatedTileIndices);
++	winpr_aligned_free((void*)surface->subbandTiles);
+ 	winpr_aligned_free(surface);
+ }
+ 
+@@ -393,50 +435,6 @@ fail:
+ 	return nullptr;
+ }
+ 
+-static inline BOOL
+-progressive_allocate_tile_cache(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface, size_t min)
+-{
+-	size_t oldIndex = 0;
+-
+-	WINPR_ASSERT(surface);
+-	WINPR_ASSERT(surface->gridSize > 0);
+-
+-	UINT32 gridSize = surface->gridSize;
+-	if (surface->tiles)
+-	{
+-		oldIndex = gridSize;
+-		while (gridSize < min)
+-		{
+-			if (gridSize > UINT32_MAX - 1024)
+-				return FALSE;
+-			gridSize += 1024;
+-		}
+-	}
+-
+-	void* tmp =
+-	    winpr_aligned_recalloc((void*)surface->tiles, gridSize, sizeof(RFX_PROGRESSIVE_TILE*), 32);
+-	if (!tmp)
+-		return FALSE;
+-	surface->tilesSize = gridSize;
+-	surface->tiles = (RFX_PROGRESSIVE_TILE**)tmp;
+-
+-	for (size_t x = oldIndex; x < surface->tilesSize; x++)
+-	{
+-		surface->tiles[x] = progressive_tile_new();
+-		if (!surface->tiles[x])
+-			return FALSE;
+-	}
+-
+-	tmp = winpr_aligned_recalloc(surface->updatedTileIndices, gridSize, sizeof(UINT32), 32);
+-	if (!tmp)
+-		return FALSE;
+-
+-	surface->gridSize = gridSize;
+-	surface->updatedTileIndices = tmp;
+-
+-	return TRUE;
+-}
+-
+ static PROGRESSIVE_SURFACE_CONTEXT* progressive_surface_context_new(UINT16 surfaceId, UINT32 width,
+                                                                     UINT32 height)
+ {
+@@ -453,18 +451,76 @@ static PROGRESSIVE_SURFACE_CONTEXT* progressive_surface_context_new(UINT16 surfa
+ 	surface->gridHeight = (height + (64 - height % 64)) / 64;
+ 	surface->gridSize = surface->gridWidth * surface->gridHeight;
+ 
+-	if (!progressive_allocate_tile_cache(surface, surface->gridSize))
++	surface->subbandTiles = (BYTE**)winpr_aligned_calloc(surface->gridSize, sizeof(BYTE*), 32);
++	if (!surface->subbandTiles)
++		goto fail;
++
++	surface->codecContexts = HashTable_New(TRUE);
++	if (!surface->codecContexts)
++		goto fail;
++
+ 	{
+-		progressive_surface_context_free(surface);
+-		return nullptr;
++		wObject* obj = HashTable_ValueObject(surface->codecContexts);
++		WINPR_ASSERT(obj);
++		obj->fnObjectFree = progressive_codec_context_free;
+ 	}
+ 
+ 	return surface;
++
++fail:
++	progressive_surface_context_free(surface);
++	return nullptr;
+ }
+ 
++static PROGRESSIVE_CODEC_CONTEXT*
++progressive_surface_get_codec_context(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
++                                      UINT32 codecContextId)
++{
++	WINPR_ASSERT(surface);
++
++	void* key = progressive_codec_context_key(codecContextId);
++	PROGRESSIVE_CODEC_CONTEXT* codec = HashTable_GetItemValue(surface->codecContexts, key);
++	if (codec)
++		return codec;
++
++	codec = progressive_codec_context_new(codecContextId, surface->gridSize);
++	if (!codec)
++		return nullptr;
++
++	if (!HashTable_Insert(surface->codecContexts, key, codec))
++	{
++		progressive_codec_context_free(codec);
++		return nullptr;
++	}
++	return codec;
++}
++
++/* Must only be called from the thread parsing the stream (never from tile workers). */
++static BYTE*
++progressive_surface_get_subband_tile(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
++                                     size_t zIdx)
++{
++	WINPR_ASSERT(surface);
++	WINPR_ASSERT(surface->subbandTiles);
++	WINPR_ASSERT(zIdx < surface->gridSize);
++
++	if (!surface->subbandTiles[zIdx])
++		surface->subbandTiles[zIdx] =
++		    (BYTE*)winpr_aligned_calloc(1, PROGRESSIVE_TILE_BUFFER_SIZE, 16);
++	return surface->subbandTiles[zIdx];
++}
++
++WINPR_ATTR_NODISCARD
++static int progressive_decode_tile_range(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                                         PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                                         const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context,
++                                         BOOL allowThreads);
++
+ static inline BOOL
+-progressive_surface_tile_replace(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
++progressive_surface_tile_replace(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                                 PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
+                                  PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                                 const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context,
+                                  const RFX_PROGRESSIVE_TILE* WINPR_RESTRICT tile, BOOL upgrade)
+ {
+ 	RFX_PROGRESSIVE_TILE* t = nullptr;
+@@ -473,15 +529,65 @@ progressive_surface_tile_replace(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT sur
+ 	if (!surface || !tile)
+ 		return FALSE;
+ 
+-	zIdx = (tile->yIdx * surface->gridWidth) + tile->xIdx;
++	PROGRESSIVE_CODEC_CONTEXT* codec = surface->activeCodecContext;
++	if (!codec)
++		return FALSE;
++
++	if ((tile->xIdx >= surface->gridWidth) || (tile->yIdx >= surface->gridHeight))
++	{
++		WLog_ERR(TAG, "Invalid tile index (%" PRIu16 ", %" PRIu16 "), grid is %" PRIu32 "x%" PRIu32,
++		         tile->xIdx, tile->yIdx, surface->gridWidth, surface->gridHeight);
++		return FALSE;
++	}
++
++	zIdx = (1ull * tile->yIdx * surface->gridWidth) + tile->xIdx;
+ 
+-	if (zIdx >= surface->tilesSize)
++	if ((zIdx >= surface->gridSize) || (zIdx >= codec->tilesSize))
+ 	{
+ 		WLog_ERR(TAG, "Invalid zIndex %" PRIuz, zIdx);
+ 		return FALSE;
+ 	}
+ 
+-	t = surface->tiles[zIdx];
++	if (region->usedTiles >= region->numTiles)
++	{
++		WLog_ERR(TAG, "Invalid tile count, only expected %" PRIu16 ", got %" PRIu16,
++		         region->numTiles, region->usedTiles);
++		return FALSE;
++	}
++
++	t = codec->tiles[zIdx];
++	if (!t)
++	{
++		if (upgrade)
++		{
++			/* A TILE_UPGRADE needs the codec context state of a previous TILE_FIRST. Decoding
++			 * it against a fresh context would only produce garbage, keep what is on screen. */
++			WLog_Print(progressive->log, WLOG_WARN,
++			           "Ignoring progressive upgrade for tile (%" PRIu16 ", %" PRIu16
++			           ") without codec context state (ctx=%" PRIu32 ")",
++			           tile->xIdx, tile->yIdx, codec->id);
++			return TRUE;
++		}
++		t = progressive_tile_new();
++		if (!t)
++			return FALSE;
++		codec->tiles[zIdx] = t;
++	}
++
++	/* Allocate the DecDwtQ buffer here, on the parsing thread, so tile workers never touch
++	 * surface->subbandTiles itself. */
++	BYTE* subband = progressive_surface_get_subband_tile(surface, zIdx);
++	if (!subband)
++		return FALSE;
++
++	if (t->regionSeq == region->seq)
++	{
++		/* The same tile appears more than once in this region. Decode everything queued so
++		 * far (serially) before the tile's stream pointers are overwritten, so the blocks are
++		 * applied in stream order and never decoded concurrently on the same buffers. */
++		if (progressive_decode_tile_range(progressive, region, context, FALSE) < 0)
++			return FALSE;
++	}
+ 
+ 	t->blockType = tile->blockType;
+ 	t->blockLen = tile->blockLen;
+@@ -494,6 +600,8 @@ progressive_surface_tile_replace(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT sur
+ 	t->quality = tile->quality;
+ 	t->x = tile->xIdx * t->width;
+ 	t->y = tile->yIdx * t->height;
++	t->subband = subband;
++	t->regionSeq = region->seq;
+ 
+ 	if (upgrade)
+ 	{
+@@ -522,26 +630,7 @@ progressive_surface_tile_replace(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT sur
+ 		t->tailData = tile->tailData;
+ 	}
+ 
+-	if (region->usedTiles >= region->numTiles)
+-	{
+-		WLog_ERR(TAG, "Invalid tile count, only expected %" PRIu16 ", got %" PRIu16,
+-		         region->numTiles, region->usedTiles);
+-		return FALSE;
+-	}
+-
+ 	region->tiles[region->usedTiles++] = t;
+-	if (!t->dirty)
+-	{
+-		if (surface->numUpdatedTiles >= surface->gridSize)
+-		{
+-			if (!progressive_allocate_tile_cache(surface, surface->numUpdatedTiles + 1))
+-				return FALSE;
+-		}
+-
+-		surface->updatedTileIndices[surface->numUpdatedTiles++] = (UINT32)zIdx;
+-	}
+-
+-	t->dirty = TRUE;
+ 	return TRUE;
+ }
+ 
+@@ -570,11 +659,27 @@ INT32 progressive_create_surface_context(PROGRESSIVE_CONTEXT* WINPR_RESTRICT pro
+ int progressive_delete_surface_context(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+                                        UINT16 surfaceId)
+ {
++	if (!progressive || !progressive->SurfaceContexts)
++		return 1;
++
+ 	progressive_set_surface_data(progressive, surfaceId, nullptr);
+ 
+ 	return 1;
+ }
+ 
++int progressive_delete_codec_context(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                                     UINT16 surfaceId, UINT32 codecContextId)
++{
++	PROGRESSIVE_SURFACE_CONTEXT* surface = progressive_get_surface_data(progressive, surfaceId);
++	if (!surface)
++		return 1;
++
++	/* Only the per-pass codec context goes away, surface->subbandTiles (DecDwtQ) must survive:
++	 * later RFX_TILE_DIFFERENCE tiles of any codec context are coded against it. */
++	HashTable_Remove(surface->codecContexts, progressive_codec_context_key(codecContextId));
++	return 1;
++}
++
+ /*
+  * Band	    Offset      Dimensions  Size
+  *
+@@ -1031,6 +1136,7 @@ progressive_decompress_tile_first(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
+ 	progressive_rfx_quant_add(quantY, quantProgY, &(tile->yBitPos));
+ 	progressive_rfx_quant_add(quantCb, quantProgCb, &(tile->cbBitPos));
+ 	progressive_rfx_quant_add(quantCr, quantProgCr, &(tile->crBitPos));
++	rc = -1;
+ 	progressive_rfx_quant_add(quantY, quantProgY, &shiftY);
+ 	if (!progressive_rfx_quant_lsub(&shiftY, 1)) /* -6 + 5 = -1 */
+ 		goto fail;
+@@ -1041,6 +1147,9 @@ progressive_decompress_tile_first(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
+ 	if (!progressive_rfx_quant_lsub(&shiftCr, 1)) /* -6 + 5 = -1 */
+ 		goto fail;
+ 
++	if (!tile->subband || !tile->current || !tile->sign)
++		goto fail;
++
+ 	pSign[0] =
+ 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->sign[((8192 + 32) * 0) + 16])); /* Y/R buffer */
+ 	pSign[1] =
+@@ -1048,14 +1157,19 @@ progressive_decompress_tile_first(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
+ 	pSign[2] =
+ 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->sign[((8192 + 32) * 2) + 16])); /* Cr/B buffer */
+ 
++	/* [MS-RDPEGFX] 3.3.1.1: the sub-band diffing tile context (DecDwtQ) is per surface tile,
++	 * independent of the codec context. RFX_TILE_DIFFERENCE tiles accumulate into it, other
++	 * tiles overwrite it. */
+ 	pCurrent[0] =
+-	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->current[((8192 + 32) * 0) + 16])); /* Y/R buffer */
++	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->subband[((8192 + 32) * 0) + 16])); /* Y/R buffer */
+ 	pCurrent[1] =
+-	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->current[((8192 + 32) * 1) + 16])); /* Cb/G buffer */
++	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->subband[((8192 + 32) * 1) + 16])); /* Cb/G buffer */
+ 	pCurrent[2] =
+-	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->current[((8192 + 32) * 2) + 16])); /* Cr/B buffer */
++	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->subband[((8192 + 32) * 2) + 16])); /* Cr/B buffer */
+ 
+ 	pBuffer = (BYTE*)BufferPool_Take(progressive->bufferPool, -1);
++	if (!pBuffer)
++		goto fail;
+ 	pSrcDst[0] =
+ 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&pBuffer[((8192 + 32) * 0) + 16])); /* Y/R buffer */
+ 	pSrcDst[1] =
+@@ -1078,13 +1192,17 @@ progressive_decompress_tile_first(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
+ 	if (rc < 0)
+ 		goto fail;
+ 
++	/* Mirror DecDwtQ into the codec context tile, TILE_UPGRADE passes refine that copy. */
++	CopyMemory(tile->current, tile->subband, PROGRESSIVE_TILE_BUFFER_SIZE);
++
+ 	{
+ 		const INT16** ptr = WINPR_REINTERPRET_CAST(pSrcDst, INT16**, const INT16**);
+ 		rc = prims->yCbCrToRGB_16s8u_P3AC4R(ptr, 64 * 2, tile->data, tile->stride,
+ 		                                    progressive->format, &roi_64x64);
+ 	}
+ fail:
+-	BufferPool_Return(progressive->bufferPool, pBuffer);
++	if (pBuffer)
++		BufferPool_Return(progressive->bufferPool, pBuffer);
+ 	return rc;
+ }
+ 
+@@ -1225,6 +1343,20 @@ static inline int16_t rawShift(wBitStream* raw, UINT32 numBits)
+ 	return input;
+ }
+ 
++WINPR_ATTR_NODISCARD
++static inline BOOL progressive_rfx_upgrade_coefficient(INT16* WINPR_RESTRICT coefficient,
++                                                       int32_t input, UINT32 shift)
++{
++	const int64_t val = *coefficient + input * (1LL << shift);
++	if ((val > INT16_MAX) || (val < INT16_MIN))
++	{
++		WLog_ERR(TAG, "upgrade: %d <= %" PRId64 " <= %d", INT16_MIN, val, INT16_MAX);
++		return FALSE;
++	}
++	*coefficient = WINPR_ASSERTING_INT_CAST(INT16, val);
++	return TRUE;
++}
++
+ static inline int progressive_rfx_upgrade_block(RFX_PROGRESSIVE_UPGRADE_STATE* WINPR_RESTRICT state,
+                                                 INT16* WINPR_RESTRICT buffer,
+                                                 INT16* WINPR_RESTRICT sign, UINT32 length,
+@@ -1243,10 +1375,8 @@ static inline int progressive_rfx_upgrade_block(RFX_PROGRESSIVE_UPGRADE_STATE* W
+ 		{
+ 			input = rawShift(raw, numBits);
+ 
+-			const int32_t shifted = input << shift;
+-			const int32_t val = buffer[index] + shifted;
+-			const int16_t ival = WINPR_ASSERTING_INT_CAST(int16_t, val);
+-			buffer[index] = ival;
++			if (!progressive_rfx_upgrade_coefficient(&buffer[index], input, shift))
++				return -1;
+ 		}
+ 
+ 		return 1;
+@@ -1272,9 +1402,8 @@ static inline int progressive_rfx_upgrade_block(RFX_PROGRESSIVE_UPGRADE_STATE* W
+ 			sign[index] = WINPR_ASSERTING_INT_CAST(int16_t, input);
+ 		}
+ 
+-		const int32_t val = input << shift;
+-		const int32_t ival = buffer[index] + val;
+-		buffer[index] = WINPR_ASSERTING_INT_CAST(INT16, ival);
++		if (!progressive_rfx_upgrade_coefficient(&buffer[index], input, shift))
++			return -1;
+ 	}
+ 
+ 	return 1;
+@@ -1461,6 +1590,10 @@ progressive_decompress_tile_upgrade(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progress
+ 	if (!(context->flags & RFX_SUBBAND_DIFFING))
+ 		WLog_WARN(TAG, "PROGRESSIVE_BLOCK_CONTEXT::flags & RFX_SUBBAND_DIFFING not set");
+ 
++	status = -1;
++	if (!tile->subband || !tile->current || !tile->sign)
++		goto fail;
++
+ 	progressive_rfx_quant_add(quantY, quantProgY, &yBitPos);
+ 	progressive_rfx_quant_add(quantCb, quantProgCb, &cbBitPos);
+ 	progressive_rfx_quant_add(quantCr, quantProgCr, &crBitPos);
+@@ -1505,6 +1638,8 @@ progressive_decompress_tile_upgrade(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progress
+ 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->current[((8192 + 32) * 2) + 16])); /* Cr/B buffer */
+ 
+ 	pBuffer = (BYTE*)BufferPool_Take(progressive->bufferPool, -1);
++	if (!pBuffer)
++		goto fail;
+ 	pSrcDst[0] =
+ 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&pBuffer[((8192 + 32) * 0) + 16])); /* Y/R buffer */
+ 	pSrcDst[1] =
+@@ -1536,21 +1671,26 @@ progressive_decompress_tile_upgrade(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progress
+ 	if (status < 0)
+ 		goto fail;
+ 
++	/* The refined coefficients are the tile's new DecDwtQ for later RFX_TILE_DIFFERENCE tiles. */
++	CopyMemory(tile->subband, tile->current, PROGRESSIVE_TILE_BUFFER_SIZE);
++
+ 	{
+ 		const INT16** ptr = WINPR_REINTERPRET_CAST(pSrcDst, INT16**, const INT16**);
+ 		status = prims->yCbCrToRGB_16s8u_P3AC4R(ptr, 64 * 2, tile->data, tile->stride,
+ 		                                        progressive->format, &roi_64x64);
+ 	}
+ fail:
+-	BufferPool_Return(progressive->bufferPool, pBuffer);
++	if (pBuffer)
++		BufferPool_Return(progressive->bufferPool, pBuffer);
+ 	return status;
+ }
+ 
+-static inline BOOL progressive_tile_read_upgrade(
+-    PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, wStream* WINPR_RESTRICT s, UINT16 blockType,
+-    UINT32 blockLen, PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
+-    PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
+-    WINPR_ATTR_UNUSED const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context)
++static inline BOOL
++progressive_tile_read_upgrade(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                              wStream* WINPR_RESTRICT s, UINT16 blockType, UINT32 blockLen,
++                              PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
++                              PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                              const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context)
+ {
+ 	RFX_PROGRESSIVE_TILE tile = WINPR_C_ARRAY_INIT;
+ 	const size_t expect = 20;
+@@ -1621,15 +1761,15 @@ static inline BOOL progressive_tile_read_upgrade(
+ 		return FALSE;
+ 	}
+ 
+-	return progressive_surface_tile_replace(surface, region, &tile, TRUE);
++	return progressive_surface_tile_replace(progressive, surface, region, context, &tile, TRUE);
+ }
+ 
+-static inline BOOL
+-progressive_tile_read(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, BOOL simple,
+-                      wStream* WINPR_RESTRICT s, UINT16 blockType, UINT32 blockLen,
+-                      PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
+-                      PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
+-                      WINPR_ATTR_UNUSED const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context)
++static inline BOOL progressive_tile_read(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                                         BOOL simple, wStream* WINPR_RESTRICT s, UINT16 blockType,
++                                         UINT32 blockLen,
++                                         PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
++                                         PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                                         const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context)
+ {
+ 	RFX_PROGRESSIVE_TILE tile = WINPR_C_ARRAY_INIT;
+ 	size_t expect = simple ? 16 : 17;
+@@ -1684,7 +1824,7 @@ progressive_tile_read(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, BOOL simp
+ 		return FALSE;
+ 	}
+ 
+-	return progressive_surface_tile_replace(surface, region, &tile, FALSE);
++	return progressive_surface_tile_replace(progressive, surface, region, context, &tile, FALSE);
+ }
+ 
+ static void CALLBACK progressive_process_tiles_tile_work_callback(PTP_CALLBACK_INSTANCE instance,
+@@ -1699,18 +1839,19 @@ static void CALLBACK progressive_process_tiles_tile_work_callback(PTP_CALLBACK_I
+ 	{
+ 		case PROGRESSIVE_WBT_TILE_SIMPLE:
+ 		case PROGRESSIVE_WBT_TILE_FIRST:
+-			progressive_decompress_tile_first(param->progressive, param->tile, param->region,
+-			                                  param->context);
++			param->status = progressive_decompress_tile_first(param->progressive, param->tile,
++			                                                  param->region, param->context);
+ 			break;
+ 
+ 		case PROGRESSIVE_WBT_TILE_UPGRADE:
+-			progressive_decompress_tile_upgrade(param->progressive, param->tile, param->region,
+-			                                    param->context);
++			param->status = progressive_decompress_tile_upgrade(param->progressive, param->tile,
++			                                                    param->region, param->context);
+ 			break;
+ 		default:
+ 			WLog_Print(param->progressive->log, WLOG_ERROR, "Invalid block type %04" PRIx16 " (%s)",
+ 			           param->tile->blockType,
+ 			           rfx_get_progressive_block_type_string(param->tile->blockType));
++			param->status = -1;
+ 			break;
+ 	}
+ }
+@@ -1722,13 +1863,11 @@ progressive_process_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+                           PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
+                           const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context)
+ {
+-	int status = 0;
+ 	size_t end = 0;
+ 	const size_t start = Stream_GetPosition(s);
+ 	UINT16 blockType = 0;
+ 	UINT32 blockLen = 0;
+ 	UINT32 count = 0;
+-	UINT16 close_cnt = 0;
+ 
+ 	WINPR_ASSERT(progressive);
+ 	WINPR_ASSERT(region);
+@@ -1810,7 +1949,32 @@ progressive_process_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 		return -1044;
+ 	}
+ 
+-	for (UINT32 idx = 0; idx < region->numTiles; idx++)
++	if (progressive_decode_tile_range(progressive, region, context, TRUE) < 0)
++		return -1;
++
++	return (SSIZE_T)(end - start);
++}
++
++/* Decode region->tiles[decodedTiles .. usedTiles - 1]. All tiles in that range are distinct
++ * (progressive_surface_tile_replace flushes before a tile repeats), so worker threads never
++ * share a tile, codec context buffer or DecDwtQ buffer. */
++static int progressive_decode_tile_range(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                                         PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                                         const PROGRESSIVE_BLOCK_CONTEXT* WINPR_RESTRICT context,
++                                         BOOL allowThreads)
++{
++	int status = 0;
++	const UINT32 first = region->decodedTiles;
++	const UINT32 last = region->usedTiles;
++	UINT32 submitted = 0;
++
++	if (first >= last)
++		return 0;
++
++	const BOOL useThreads =
++	    allowThreads && progressive->rfx_context->priv->UseThreads && ((last - first) > 1);
++
++	for (UINT32 idx = first; idx < last; idx++)
+ 	{
+ 		RFX_PROGRESSIVE_TILE* tile = region->tiles[idx];
+ 		PROGRESSIVE_TILE_PROCESS_WORK_PARAM* param = &progressive->params[idx];
+@@ -1818,51 +1982,49 @@ progressive_process_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 		param->region = region;
+ 		param->context = context;
+ 		param->tile = tile;
++		param->status = 0;
+ 
+-		if (progressive->rfx_context->priv->UseThreads)
++		if (useThreads && (submitted == idx - first))
+ 		{
+ 			progressive->work_objects[idx] = CreateThreadpoolWork(
+ 			    progressive_process_tiles_tile_work_callback, (void*)param, nullptr);
+-			if (!progressive->work_objects[idx])
++			if (progressive->work_objects[idx])
+ 			{
+-				WLog_Print(progressive->log, WLOG_ERROR,
+-				           "Failed to create ThreadpoolWork for tile %" PRIu32, idx);
+-				status = -1;
+-				break;
++				SubmitThreadpoolWork(progressive->work_objects[idx]);
++				submitted++;
++				continue;
+ 			}
+ 
+-			SubmitThreadpoolWork(progressive->work_objects[idx]);
+-
+-			close_cnt = WINPR_ASSERTING_INT_CAST(UINT16, idx + 1);
+-		}
+-		else
+-		{
+-			progressive_process_tiles_tile_work_callback(nullptr, param, nullptr);
++			WLog_Print(progressive->log, WLOG_WARN,
++			           "Failed to create ThreadpoolWork for tile %" PRIu32 ", decoding inline",
++			           idx);
+ 		}
+ 
+-		if (status < 0)
+-		{
+-			WLog_Print(progressive->log, WLOG_ERROR, "Failed to decompress %s at %" PRIu16,
+-			           rfx_get_progressive_block_type_string(tile->blockType), idx);
+-			goto fail;
+-		}
++		progressive_process_tiles_tile_work_callback(nullptr, param, nullptr);
++	}
++
++	for (UINT32 idx = first; idx < first + submitted; idx++)
++	{
++		WaitForThreadpoolWorkCallbacks(progressive->work_objects[idx], FALSE);
++		CloseThreadpoolWork(progressive->work_objects[idx]);
++		progressive->work_objects[idx] = nullptr;
+ 	}
+ 
+-	if (progressive->rfx_context->priv->UseThreads)
++	for (UINT32 idx = first; idx < last; idx++)
+ 	{
+-		for (UINT32 idx = 0; idx < close_cnt; idx++)
++		if (progressive->params[idx].status < 0)
+ 		{
+-			WaitForThreadpoolWorkCallbacks(progressive->work_objects[idx], FALSE);
+-			CloseThreadpoolWork(progressive->work_objects[idx]);
++			WLog_Print(progressive->log, WLOG_ERROR,
++			           "Failed to decompress %s at tile %" PRIu32 " (status=%d)",
++			           rfx_get_progressive_block_type_string(region->tiles[idx]->blockType), idx,
++			           progressive->params[idx].status);
++			status = -1;
++			break;
+ 		}
+ 	}
+ 
+-fail:
+-
+-	if (status < 0)
+-		return -1;
+-
+-	return (SSIZE_T)(end - start);
++	region->decodedTiles = WINPR_ASSERTING_INT_CAST(UINT16, last);
++	return status;
+ }
+ 
+ static inline SSIZE_T progressive_wb_sync(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+@@ -2061,6 +2223,10 @@ progressive_wb_read_region_header(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
+                                   PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region)
+ {
+ 	region->usedTiles = 0;
++	region->decodedTiles = 0;
++	region->seq++;
++	if (region->seq == 0) /* 0 is the value of never used tiles */
++		region->seq++;
+ 
+ 	if (!Stream_CheckAndLogRequiredLength(TAG, s, 12))
+ 		return -1011;
+@@ -2160,11 +2326,30 @@ static inline SSIZE_T progressive_wb_skip_region(PROGRESSIVE_CONTEXT* WINPR_REST
+ 	return rc;
+ }
+ 
++typedef struct
++{
++	BYTE* pDstData;
++	UINT32 DstFormat;
++	UINT32 nDstStep;
++	UINT32 nXDst;
++	UINT32 nYDst;
++	REGION16* invalidRegion;
++} PROGRESSIVE_DST_TARGET;
++
++WINPR_ATTR_NODISCARD
++static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                                PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
++                                BYTE* WINPR_RESTRICT pDstData, UINT32 DstFormat, UINT32 nDstStep,
++                                UINT32 nXDst, UINT32 nYDst,
++                                PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                                REGION16* WINPR_RESTRICT invalidRegion);
++
+ static inline SSIZE_T progressive_wb_region(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+                                             wStream* WINPR_RESTRICT s, UINT16 blockType,
+                                             UINT32 blockLen,
+                                             PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
+-                                            PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region)
++                                            PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                                            const PROGRESSIVE_DST_TARGET* WINPR_RESTRICT dst)
+ {
+ 	SSIZE_T rc = -1;
+ 	UINT16 boxLeft = 0;
+@@ -2278,13 +2463,19 @@ static inline SSIZE_T progressive_wb_region(PROGRESSIVE_CONTEXT* WINPR_RESTRICT
+ 	const SSIZE_T res = progressive_process_tiles(progressive, s, region, surface, context);
+ 	if (res < 0)
+ 		return -1;
++
++	/* Blit exactly the tiles of this region, clipped to this region's rects. */
++	if (dst && !update_tiles(progressive, surface, dst->pDstData, dst->DstFormat, dst->nDstStep,
++	                         dst->nXDst, dst->nYDst, region, dst->invalidRegion))
++		return -2002;
+ 	return rc;
+ }
+ 
+ static inline SSIZE_T progressive_parse_block(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+                                               wStream* WINPR_RESTRICT s,
+                                               PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
+-                                              PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region)
++                                              PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
++                                              const PROGRESSIVE_DST_TARGET* WINPR_RESTRICT dst)
+ {
+ 	UINT16 blockType = 0;
+ 	UINT32 blockLen = 0;
+@@ -2328,7 +2519,8 @@ static inline SSIZE_T progressive_parse_block(PROGRESSIVE_CONTEXT* WINPR_RESTRIC
+ 			break;
+ 
+ 		case PROGRESSIVE_WBT_REGION:
+-			rc = progressive_wb_region(progressive, &sub, blockType, blockLen, surface, region);
++			rc =
++			    progressive_wb_region(progressive, &sub, blockType, blockLen, surface, region, dst);
+ 			break;
+ 
+ 		default:
+@@ -2389,17 +2581,15 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 			goto fail;
+ 	}
+ 
+-	for (UINT32 i = 0; i < surface->numUpdatedTiles; i++)
++	/* Only the tiles decoded for this region: tiles of earlier PDUs or regions of the same
++	 * frameId must never be blitted again (their data may be stale for this region's rects). */
++	for (UINT32 i = 0; i < region->usedTiles; i++)
+ 	{
+ 		UINT32 nbUpdateRects = 0;
+ 		const RECTANGLE_16* updateRects = nullptr;
+ 		RECTANGLE_16 updateRect = WINPR_C_ARRAY_INIT;
+ 
+-		WINPR_ASSERT(surface->updatedTileIndices);
+-		const UINT32 index = surface->updatedTileIndices[i];
+-
+-		WINPR_ASSERT(index < surface->tilesSize);
+-		RFX_PROGRESSIVE_TILE* tile = surface->tiles[index];
++		RFX_PROGRESSIVE_TILE* tile = region->tiles[i];
+ 		WINPR_ASSERT(tile);
+ 
+ 		const UINT32 dl = nXDst + tile->x;
+@@ -2449,7 +2639,6 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 			}
+ 		}
+ 
+-		tile->dirty = FALSE;
+ 		success = TRUE;
+ 
+ 	loop_end:
+@@ -2465,15 +2654,16 @@ fail:
+ 	return rc;
+ }
+ 
+-INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+-                             const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
+-                             BYTE* WINPR_RESTRICT pDstData, UINT32 DstFormat, UINT32 nDstStep,
+-                             UINT32 nXDst, UINT32 nYDst, REGION16* WINPR_RESTRICT invalidRegion,
+-                             UINT16 surfaceId, UINT32 frameId)
++INT32 progressive_decompress_ex(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                                const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
++                                BYTE* WINPR_RESTRICT pDstData, UINT32 DstFormat, UINT32 nDstStep,
++                                UINT32 nXDst, UINT32 nYDst, REGION16* WINPR_RESTRICT invalidRegion,
++                                UINT16 surfaceId, UINT32 codecContextId, UINT32 frameId)
+ {
+ 	INT32 rc = -1;
+ 
+ 	WINPR_ASSERT(progressive);
++	WINPR_UNUSED(frameId);
+ 	PROGRESSIVE_SURFACE_CONTEXT* surface = progressive_get_surface_data(progressive, surfaceId);
+ 
+ 	if (!surface)
+@@ -2483,15 +2673,19 @@ INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 		return -1001;
+ 	}
+ 
+-	PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region = &progressive->region;
+-	WINPR_ASSERT(region);
+-
+-	if (surface->frameId != frameId)
++	PROGRESSIVE_CODEC_CONTEXT* codec =
++	    progressive_surface_get_codec_context(surface, codecContextId);
++	if (!codec)
+ 	{
+-		surface->frameId = frameId;
+-		surface->numUpdatedTiles = 0;
++		WLog_Print(progressive->log, WLOG_ERROR,
++		           "ProgressiveRegion failed to get codec context %" PRIu32 " for surface %" PRIu16,
++		           codecContextId, surfaceId);
++		return -1001;
+ 	}
+ 
++	PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region = &progressive->region;
++	WINPR_ASSERT(region);
++
+ 	wStream ss = WINPR_C_ARRAY_INIT;
+ 	wStream* s = Stream_StaticConstInit(&ss, pSrcData, SrcSize);
+ 	WINPR_ASSERT(s);
+@@ -2509,11 +2703,22 @@ INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 			break;
+ 	}
+ 
++	const PROGRESSIVE_DST_TARGET dst = { .pDstData = pDstData,
++	                                     .DstFormat = DstFormat,
++	                                     .nDstStep = nDstStep,
++	                                     .nXDst = nXDst,
++	                                     .nYDst = nYDst,
++	                                     .invalidRegion = invalidRegion };
++
++	surface->activeCodecContext = codec;
++	region->usedTiles = 0;
++	region->decodedTiles = 0;
++
+ 	const size_t start = Stream_GetPosition(s);
+ 	progressive->state = 0; /* Set state to not initialized */
+ 	while (Stream_GetRemainingLength(s) > 0)
+ 	{
+-		if (progressive_parse_block(progressive, s, surface, region) < 0)
++		if (progressive_parse_block(progressive, s, surface, region, &dst) < 0)
+ 			goto fail;
+ 	}
+ 
+@@ -2529,15 +2734,24 @@ INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+ 		}
+ 	}
+ 
+-	if (!update_tiles(progressive, surface, pDstData, DstFormat, nDstStep, nXDst, nYDst, region,
+-	                  invalidRegion))
+-		return -2002;
+-
+ 	rc = 1;
+ fail:
++	surface->activeCodecContext = nullptr;
++	region->usedTiles = 0;
++	region->decodedTiles = 0;
+ 	return rc;
+ }
+ 
++INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
++                             const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
++                             BYTE* WINPR_RESTRICT pDstData, UINT32 DstFormat, UINT32 nDstStep,
++                             UINT32 nXDst, UINT32 nYDst, REGION16* WINPR_RESTRICT invalidRegion,
++                             UINT16 surfaceId, UINT32 frameId)
++{
++	return progressive_decompress_ex(progressive, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
++	                                 nXDst, nYDst, invalidRegion, surfaceId, 0, frameId);
++}
++
+ BOOL progressive_rfx_write_message_progressive_simple(
+     PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, wStream* WINPR_RESTRICT s,
+     const RFX_MESSAGE* WINPR_RESTRICT msg)
+@@ -2686,7 +2900,13 @@ fail:
+ 
+ BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive)
+ {
+-	return (progressive != nullptr);
++	if (!progressive)
++		return FALSE;
++
++	/* ResetGraphics: drop all surfaces including their DecDwtQ and codec contexts. */
++	if (progressive->SurfaceContexts)
++		HashTable_Clear(progressive->SurfaceContexts);
++	return TRUE;
+ }
+ 
+ PROGRESSIVE_CONTEXT* progressive_context_new(BOOL Compressor)
+diff --git a/libfreerdp/codec/progressive.h b/libfreerdp/codec/progressive.h
+index d520bc9..64e7f9d 100644
+--- a/libfreerdp/codec/progressive.h
++++ b/libfreerdp/codec/progressive.h
+@@ -129,6 +129,12 @@ typedef struct
+ 	UINT16 pass;
+ 	BYTE* sign;
+ 
++	/* Non-owning pointer to the surface's sub-band diffing tile context (DecDwtQ) for this
++	 * tile position, refreshed on every tile read (main thread). */
++	BYTE* subband;
++	/* PROGRESSIVE_BLOCK_REGION::seq of the region this tile was last read in */
++	UINT32 regionSeq;
++
+ 	RFX_COMPONENT_CODEC_QUANT yBitPos;
+ 	RFX_COMPONENT_CODEC_QUANT cbBitPos;
+ 	RFX_COMPONENT_CODEC_QUANT crBitPos;
+@@ -149,6 +155,7 @@ typedef struct
+ 	PROGRESSIVE_BLOCK_REGION* region;
+ 	const PROGRESSIVE_BLOCK_CONTEXT* context;
+ 	RFX_PROGRESSIVE_TILE* tile;
++	int status;
+ } PROGRESSIVE_TILE_PROCESS_WORK_PARAM;
+ 
+ struct S_PROGRESSIVE_BLOCK_REGION
+@@ -163,6 +170,8 @@ struct S_PROGRESSIVE_BLOCK_REGION
+ 	BYTE flags;
+ 	UINT16 numTiles;
+ 	UINT16 usedTiles;
++	UINT16 decodedTiles;
++	UINT32 seq;
+ 	UINT32 tileDataSize;
+ 	RFX_RECT rects[0x10000];
+ 	RFX_COMPONENT_CODEC_QUANT quantVals[0x100];
+@@ -186,6 +195,18 @@ typedef struct
+ 	UINT32 blockLen;
+ } PROGRESSIVE_BLOCK_FRAME_END;
+ 
++/* [MS-RDPEGFX] 3.3.1.1 codec context: per-pass progressive upgrade state of the tiles,
++ * keyed by (surfaceId, codecContextId). Released on DeleteEncodingContext. */
++typedef struct
++{
++	UINT32 id;
++	UINT32 tilesSize;
++	RFX_PROGRESSIVE_TILE** tiles; /* lazily allocated, indexed by zIdx */
++} PROGRESSIVE_CODEC_CONTEXT;
++
++/* Per surfaceId state. subbandTiles holds the sub-band diffing tile contexts (DecDwtQ,
++ * 3 * (8192 + 32) bytes each, keyed by (surfaceId, xIdx, yIdx)) and lives as long as the
++ * surface. codecContexts maps codecContextId + 1 to PROGRESSIVE_CODEC_CONTEXT. */
+ typedef struct
+ {
+ 	UINT16 id;
+@@ -194,11 +215,9 @@ typedef struct
+ 	UINT32 gridWidth;
+ 	UINT32 gridHeight;
+ 	UINT32 gridSize;
+-	RFX_PROGRESSIVE_TILE** tiles;
+-	size_t tilesSize;
+-	UINT32 frameId;
+-	UINT32 numUpdatedTiles;
+-	UINT32* updatedTileIndices;
++	BYTE** subbandTiles;
++	wHashTable* codecContexts;
++	PROGRESSIVE_CODEC_CONTEXT* activeCodecContext; /* valid only during a decompress call */
+ } PROGRESSIVE_SURFACE_CONTEXT;
+ 
+ typedef enum
+diff --git a/libfreerdp/codec/test/TestFreeRDPCodecProgressive.c b/libfreerdp/codec/test/TestFreeRDPCodecProgressive.c
+index 78f118e..6efc2f3 100644
+--- a/libfreerdp/codec/test/TestFreeRDPCodecProgressive.c
++++ b/libfreerdp/codec/test/TestFreeRDPCodecProgressive.c
+@@ -20,6 +20,7 @@
+ #include <freerdp/crypto/crypto.h>
+ 
+ #include "../progressive.h"
++#include "../rfx_constants.h"
+ 
+ /**
+  * Microsoft Progressive Codec Sample Data
+@@ -1123,6 +1124,272 @@ fail:
+ 	return res;
+ }
+ 
++/* Set RFX_TILE_DIFFERENCE on every TILE_SIMPLE block of a progressive bitstream. */
++static BOOL test_progressive_mark_tiles_difference(BYTE* data, size_t length)
++{
++	size_t tiles = 0;
++	size_t off = 0;
++	while (off + 6 <= length)
++	{
++		const UINT16 type = (UINT16)(data[off] | (data[off + 1] << 8));
++		const UINT32 blen = (UINT32)data[off + 2] | ((UINT32)data[off + 3] << 8) |
++		                    ((UINT32)data[off + 4] << 16) | ((UINT32)data[off + 5] << 24);
++		if ((blen < 6) || (blen > length - off))
++			return FALSE;
++
++		if ((type == PROGRESSIVE_WBT_REGION) && (blen >= 18))
++		{
++			const BYTE* h = &data[off + 6];
++			const UINT16 numRects = (UINT16)(h[1] | (h[2] << 8));
++			const BYTE numQuant = h[3];
++			const BYTE numProgQuant = h[4];
++			const UINT16 numTiles = (UINT16)(h[6] | (h[7] << 8));
++			size_t p = off + 18 + 8ull * numRects + 5ull * numQuant + 16ull * numProgQuant;
++			for (UINT16 t = 0; t < numTiles; t++)
++			{
++				if (p + 14 > off + blen)
++					return FALSE;
++				const UINT16 ttype = (UINT16)(data[p] | (data[p + 1] << 8));
++				const UINT32 tlen = (UINT32)data[p + 2] | ((UINT32)data[p + 3] << 8) |
++				                    ((UINT32)data[p + 4] << 16) | ((UINT32)data[p + 5] << 24);
++				if (tlen < 14)
++					return FALSE;
++				if (ttype == PROGRESSIVE_WBT_TILE_SIMPLE)
++				{
++					data[p + 13] |= RFX_TILE_DIFFERENCE; /* flags */
++					tiles++;
++				}
++				p += tlen;
++			}
++		}
++		off += blen;
++	}
++	return tiles > 0;
++}
++
++/* Overwrite xIdx of the tile at index tileIndex of the first region. */
++static BOOL test_progressive_set_tile_xidx(BYTE* data, size_t length, UINT16 tileIndex,
++                                           UINT16 xIdx)
++{
++	size_t off = 0;
++	while (off + 6 <= length)
++	{
++		const UINT16 type = (UINT16)(data[off] | (data[off + 1] << 8));
++		const UINT32 blen = (UINT32)data[off + 2] | ((UINT32)data[off + 3] << 8) |
++		                    ((UINT32)data[off + 4] << 16) | ((UINT32)data[off + 5] << 24);
++		if ((blen < 6) || (blen > length - off))
++			return FALSE;
++
++		if ((type == PROGRESSIVE_WBT_REGION) && (blen >= 18))
++		{
++			const BYTE* h = &data[off + 6];
++			const UINT16 numRects = (UINT16)(h[1] | (h[2] << 8));
++			const UINT16 numTiles = (UINT16)(h[6] | (h[7] << 8));
++			size_t p = off + 18 + 8ull * numRects + 5ull * h[3] + 16ull * h[4];
++			for (UINT16 t = 0; t < numTiles; t++)
++			{
++				if (p + 14 > off + blen)
++					return FALSE;
++				const UINT32 tlen = (UINT32)data[p + 2] | ((UINT32)data[p + 3] << 8) |
++				                    ((UINT32)data[p + 4] << 16) | ((UINT32)data[p + 5] << 24);
++				if (tlen < 14)
++					return FALSE;
++				if (t == tileIndex)
++				{
++					data[p + 9] = (BYTE)(xIdx & 0xFF);
++					data[p + 10] = (BYTE)(xIdx >> 8);
++					return TRUE;
++				}
++				p += tlen;
++			}
++			return FALSE;
++		}
++		off += blen;
++	}
++	return FALSE;
++}
++
++static BOOL test_progressive_decode_to(PROGRESSIVE_CONTEXT* progressive, const BYTE* data,
++                                       UINT32 size, BYTE* dst, UINT32 width, UINT32 height,
++                                       UINT16 surfaceId, UINT32 codecContextId, UINT32 frameId)
++{
++	REGION16 invalidRegion = WINPR_C_ARRAY_INIT;
++	region16_init(&invalidRegion);
++	memset(dst, 0, 4ull * width * height);
++	const INT32 rc =
++	    progressive_decompress_ex(progressive, data, size, dst, PIXEL_FORMAT_BGRX32, width * 4, 0,
++	                              0, &invalidRegion, surfaceId, codecContextId, frameId);
++	region16_uninit(&invalidRegion);
++	if (rc < 0)
++		printf("progressive_decompress_ex failed: %" PRId32 "\n", rc);
++	return rc >= 0;
++}
++
++/**
++ * [MS-RDPEGFX] 3.3.1.1: the sub-band diffing tile contexts (DecDwtQ) are kept per surface and
++ * must survive DeleteEncodingContext. A RFX_TILE_DIFFERENCE tile sent with a new codecContextId
++ * after the previous codec context was deleted must still be added to the old DecDwtQ.
++ */
++static BOOL test_subband_diffing_survives_codec_context_delete(UINT32 threadingFlags)
++{
++	BOOL res = FALSE;
++	const UINT32 width = 128;
++	const UINT32 height = 64;
++	const size_t size = 4ull * width * height;
++	const UINT16 surfaceId = 3;
++	BYTE* src = calloc(1, size);
++	BYTE* full = nullptr;
++	BYTE* diff = nullptr;
++	UINT32 fullSize = 0;
++	BYTE* base = calloc(1, size);
++	BYTE* ref = calloc(1, size);
++	BYTE* out = calloc(1, size);
++	BYTE* lost = calloc(1, size);
++	PROGRESSIVE_CONTEXT* enc = progressive_context_new(TRUE);
++	PROGRESSIVE_CONTEXT* refDec = progressive_context_new_ex(FALSE, threadingFlags);
++	PROGRESSIVE_CONTEXT* dec = progressive_context_new_ex(FALSE, threadingFlags);
++
++	if (!src || !base || !ref || !out || !lost || !enc || !refDec || !dec)
++		goto fail;
++
++	for (UINT32 y = 0; y < height; y++)
++	{
++		for (UINT32 x = 0; x < width; x++)
++		{
++			BYTE* px = &src[(4ull * width * y) + 4ull * x];
++			const BYTE r = (x < 64) ? 170 : 100;
++			const BYTE g = (x < 64) ? 110 : 150;
++			const BYTE b = (x < 64) ? 90 : 160;
++			if (!FreeRDPWriteColor(px, PIXEL_FORMAT_BGRX32,
++			                       FreeRDPGetColor(PIXEL_FORMAT_BGRX32, r, g, b, 0xFF)))
++				goto fail;
++		}
++	}
++
++	{
++		BYTE* encData = nullptr;
++		if (progressive_compress(enc, src, (UINT32)size, PIXEL_FORMAT_BGRX32, width, height,
++		                         width * 4, nullptr, &encData, &fullSize) <= 0)
++			goto fail;
++		full = malloc(fullSize);
++		diff = malloc(fullSize);
++		if (!full || !diff)
++			goto fail;
++		memcpy(full, encData, fullSize);
++		memcpy(diff, encData, fullSize);
++	}
++	if (!test_progressive_mark_tiles_difference(diff, fullSize))
++	{
++		printf("failed to mark tiles as RFX_TILE_DIFFERENCE\n");
++		goto fail;
++	}
++
++	/* Reference: full tile then difference tile on the same codec context. */
++	if (progressive_create_surface_context(refDec, surfaceId, width, height) < 0)
++		goto fail;
++	if (!test_progressive_decode_to(refDec, full, fullSize, base, width, height, surfaceId, 7, 1))
++		goto fail;
++	if (!test_progressive_decode_to(refDec, diff, fullSize, ref, width, height, surfaceId, 7, 2))
++		goto fail;
++	if (memcmp(base, ref, size) == 0)
++	{
++		printf("RFX_TILE_DIFFERENCE tile did not change the output, test is not meaningful\n");
++		goto fail;
++	}
++
++	/* DecDwtQ lost (what the broken patch did): difference applied to zero coefficients. */
++	if (progressive_create_surface_context(refDec, surfaceId + 1, width, height) < 0)
++		goto fail;
++	if (!test_progressive_decode_to(refDec, diff, fullSize, lost, width, height, surfaceId + 1, 1,
++	                                1))
++		goto fail;
++
++	/* Under test: full tile on ctx 7, DeleteEncodingContext(7), difference tile on ctx 8. */
++	if (progressive_create_surface_context(dec, surfaceId, width, height) < 0)
++		goto fail;
++	if (!test_progressive_decode_to(dec, full, fullSize, out, width, height, surfaceId, 7, 1))
++		goto fail;
++	if (memcmp(out, base, size) != 0)
++	{
++		printf("first decode mismatch\n");
++		goto fail;
++	}
++	if (progressive_delete_codec_context(dec, surfaceId, 7) < 0)
++		goto fail;
++	if (!test_progressive_decode_to(dec, diff, fullSize, out, width, height, surfaceId, 8, 2))
++		goto fail;
++	if (memcmp(out, ref, size) != 0)
++	{
++		printf("RFX_TILE_DIFFERENCE after DeleteEncodingContext + new codecContextId does not "
++		       "match the reference: DecDwtQ was not preserved\n");
++		goto fail;
++	}
++	if (memcmp(out, lost, size) == 0)
++	{
++		printf("RFX_TILE_DIFFERENCE was applied to a wiped DecDwtQ\n");
++		goto fail;
++	}
++
++	/* DeleteSurface releases DecDwtQ: the same difference tile now starts from zero. */
++	if (progressive_delete_surface_context(dec, surfaceId) < 0)
++		goto fail;
++	if (progressive_create_surface_context(dec, surfaceId, width, height) < 0)
++		goto fail;
++	if (!test_progressive_decode_to(dec, diff, fullSize, out, width, height, surfaceId, 8, 3))
++		goto fail;
++	if (memcmp(out, lost, size) != 0)
++	{
++		printf("DecDwtQ survived progressive_delete_surface_context\n");
++		goto fail;
++	}
++
++	/* A region repeating a tile index is decoded in stream order: the last block wins. */
++	if (!test_progressive_set_tile_xidx(full, fullSize, 1, 0))
++		goto fail;
++	if (progressive_create_surface_context(dec, surfaceId + 2, width, height) < 0)
++		goto fail;
++	if (!test_progressive_decode_to(dec, full, fullSize, out, width, height, surfaceId + 2, 1, 5))
++		goto fail;
++	for (UINT32 y = 0; y < height; y++)
++	{
++		const BYTE* line = &out[4ull * width * y];
++		const BYTE* expect = &base[(4ull * width * y) + 4ull * 64];
++		if (memcmp(line, expect, 4ull * 64) != 0)
++		{
++			printf("duplicate tile index in region not decoded in stream order (line %" PRIu32
++			       ")\n",
++			       y);
++			goto fail;
++		}
++	}
++
++	/* progressive_context_reset (ResetGraphics) releases all surfaces. */
++	if (!progressive_context_reset(dec))
++		goto fail;
++	if (progressive_decompress_ex(dec, diff, fullSize, out, PIXEL_FORMAT_BGRX32, width * 4, 0, 0,
++	                              nullptr, surfaceId, 8, 4) >= 0)
++	{
++		printf("surface context survived progressive_context_reset\n");
++		goto fail;
++	}
++
++	res = TRUE;
++fail:
++	printf("%s(threadingFlags=0x%08" PRIx32 "): %s\n", __func__, threadingFlags,
++	       res ? "OK" : "FAILED");
++	progressive_context_free(enc);
++	progressive_context_free(refDec);
++	progressive_context_free(dec);
++	free(src);
++	free(full);
++	free(diff);
++	free(base);
++	free(ref);
++	free(out);
++	free(lost);
++	return res;
++}
++
+ static BOOL readUInt(FILE* fp, const char* prefix, const char* postfix, UINT32* pval)
+ {
+ 	WINPR_ASSERT(fp);
+@@ -1505,6 +1772,10 @@ int TestFreeRDPCodecProgressive(int argc, char* argv[])
+ 		    */
+ 		if (!test_encode_decode(ms_sample_path))
+ 			goto fail;
++		if (!test_subband_diffing_survives_codec_context_delete(0))
++			goto fail;
++		if (!test_subband_diffing_survives_codec_context_delete(THREADING_FLAGS_DISABLE_THREADS))
++			goto fail;
+ 		rc = 0;
+ 	}
+ 
+diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
+index 387ddc7..dec3a30 100644
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -1174,9 +1174,10 @@ static UINT gdi_SurfaceCommand_Progressive(rdpGdi* gdi, RdpgfxClientContext* con
+ 
+ 	region16_init(&invalidRegion);
+ 
+-	rc = progressive_decompress(surface->codecs->progressive, cmd->data, cmd->length, surface->data,
+-	                            surface->format, surface->scanline, cmd->left, cmd->top,
+-	                            &invalidRegion, surfaceId, gdi->frameId);
++	rc = progressive_decompress_ex(surface->codecs->progressive, cmd->data, cmd->length,
++	                               surface->data, surface->format, surface->scanline, cmd->left,
++	                               cmd->top, &invalidRegion, surfaceId, cmd->contextId,
++	                               gdi->frameId);
+ 
+ 	if (rc < 0)
+ 	{
+@@ -1304,8 +1305,15 @@ gdi_DeleteEncodingContext(RdpgfxClientContext* context,
+ {
+ 	WINPR_ASSERT(context);
+ 	WINPR_ASSERT(deleteEncodingContext);
+-	WINPR_UNUSED(context);
+-	WINPR_UNUSED(deleteEncodingContext);
++
++	/* Only the progressive codec context (per-pass upgrade state) is released, the surface's
++	 * sub-band diffing tile contexts (DecDwtQ) persist until DeleteSurface / ResetGraphics. */
++	EnterCriticalSection(&context->mux);
++	if (context->codecs && context->codecs->progressive)
++		(void)progressive_delete_codec_context(context->codecs->progressive,
++		                                       deleteEncodingContext->surfaceId,
++		                                       deleteEncodingContext->codecContextId);
++	LeaveCriticalSection(&context->mux);
+ 	return CHANNEL_RC_OK;
+ }
+ 
+diff --git a/libfreerdp/primitives/sse/prim_add_sse3.c b/libfreerdp/primitives/sse/prim_add_sse3.c
+index de52c1b..8f143e2 100644
+--- a/libfreerdp/primitives/sse/prim_add_sse3.c
++++ b/libfreerdp/primitives/sse/prim_add_sse3.c
+@@ -51,6 +51,7 @@ static pstatus_t sse3_add_16s_inplace(INT16* WINPR_RESTRICT pSrcDst1,
+ 		/* Incrementing the pointer skips over 16-byte boundary. */
+ 		return generic->add_16s_inplace(pSrcDst1, pSrcDst2, ulen);
+ 	}
++	size_t len = ulen;
+ 	/* Get to the 16-byte boundary now. */
+ 	const size_t rem = ((UINT_PTR)dptr1 & 0xf) / sizeof(INT16);
+ 	if (rem != 0)
+@@ -61,9 +62,9 @@ static pstatus_t sse3_add_16s_inplace(INT16* WINPR_RESTRICT pSrcDst1,
+ 			return status;
+ 		dptr1 += add;
+ 		dptr2 += add;
++		len -= add;
+ 	}
+ 	/* Use 4 128-bit SSE registers. */
+-	size_t len = ulen;
+ 	size_t count = len >> (7 - shifts);
+ 	len -= count << (7 - shifts);
+ 	if (((const ULONG_PTR)dptr1 & 0x0f) || ((const ULONG_PTR)dptr2 & 0x0f))

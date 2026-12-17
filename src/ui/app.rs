@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -14,7 +14,7 @@ use relm4::prelude::*;
 use super::card::{Card, CardInit, CardMsg, CardOutput};
 use super::demo::Demo;
 use super::dialogs;
-use super::logic::{self, CardState, ExitInfo, error_text, sign_in_error_text};
+use super::logic::{self, BatchAction, CardState, ExitInfo, LOG_BATCH_INTERVAL, LogBatch, error_text, sign_in_error_text};
 use super::logview::{LogStore, LogViewer, LogViewerMsg};
 use super::service::{ManualLogin, Service, SessionHandle, rdp_file_title};
 use super::session_bar::SessionBar;
@@ -55,11 +55,14 @@ fn session_profile_hint(settings: &ConnectionSettings) -> String {
         GraphicsCodec::Progressive => "RemoteFX",
         GraphicsCodec::Legacy => "Legacy",
     };
+    let mut hint = codec.to_owned();
     if settings.graphics.frame_pacing == FramePacing::Unthrottled {
-        format!("{codec} · Low latency")
-    } else {
-        codec.to_owned()
+        hint.push_str(" · Low latency");
     }
+    if settings.advanced.suspend_frame_ack && settings.graphics.codec != GraphicsCodec::Legacy {
+        hint.push_str(" · No frame ack");
+    }
+    hint
 }
 
 pub struct AppInit {
@@ -137,6 +140,8 @@ pub struct App {
     titles: HashMap<String, String>,
     logs: LogStore,
     log_viewer: Controller<LogViewer>,
+    /// The resource whose log the log window was last opened for.
+    log_viewer_key: Option<String>,
     session_bar: SessionBar,
     next_generation: u64,
 }
@@ -183,6 +188,8 @@ pub enum Cmd {
     Launched { key: String, generation: u64, result: Result<SessionHandle, ConnectFailure> },
     SavedPassword { key: String, generation: u64, password: Option<String> },
     Session { key: String, generation: u64, event: SessionEvent },
+    /// Log lines of a session, batched (see [`LogBatch`]).
+    SessionLogs { key: String, generation: u64, lines: Vec<String> },
     ClientsDetected(Clients),
     Toast(String),
     Nothing,
@@ -428,11 +435,40 @@ impl App {
         let scale = self.local_scale();
         let out = sender.command_sender().clone();
         let sink_key = key.to_owned();
+        // Log lines reach the GTK thread in batches; every other event first
+        // sends the lines before it, so the order is kept.
+        let batch = Arc::new(Mutex::new(LogBatch::default()));
         let events: EventSink = Arc::new(move |event: SessionEvent| {
             if matches!(event, SessionEvent::Exited { .. }) {
                 LIVE_SESSIONS.fetch_sub(1, Ordering::SeqCst);
             }
-            let _ = out.send(Cmd::Session { key: sink_key.clone(), generation, event });
+            let send_lines = |lines: Vec<String>| {
+                if !lines.is_empty() {
+                    let _ = out.send(Cmd::SessionLogs { key: sink_key.clone(), generation, lines });
+                }
+            };
+            let mut pending = batch.lock().unwrap_or_else(|e| e.into_inner());
+            match event {
+                SessionEvent::Log(line) => match pending.push(line) {
+                    BatchAction::Wait => {}
+                    BatchAction::Send(lines) => send_lines(lines),
+                    BatchAction::Schedule => {
+                        let (batch, out, key) = (batch.clone(), out.clone(), sink_key.clone());
+                        relm4::spawn(async move {
+                            tokio::time::sleep(LOG_BATCH_INTERVAL).await;
+                            let mut pending = batch.lock().unwrap_or_else(|e| e.into_inner());
+                            let lines = pending.flush_due();
+                            if !lines.is_empty() {
+                                let _ = out.send(Cmd::SessionLogs { key, generation, lines });
+                            }
+                        });
+                    }
+                },
+                event => {
+                    send_lines(pending.take());
+                    let _ = out.send(Cmd::Session { key: sink_key.clone(), generation, event });
+                }
+            }
         });
         let key = key.to_owned();
         sender.oneshot_command(async move {
@@ -512,19 +548,30 @@ impl App {
         });
     }
 
+    /// True when the log window is open on `key`'s log.
+    fn log_viewer_shows(&self, key: &str) -> bool {
+        self.log_viewer_key.as_deref() == Some(key) && self.log_viewer.widget().is_visible()
+    }
+
+    fn handle_session_logs(&mut self, key: String, generation: u64, lines: Vec<String>) {
+        if let Some(session) = self.sessions.get_mut(&key).filter(|s| s.generation == generation) {
+            for line in &lines {
+                if let Some(explanation) = freerdp::explain_log_line(line) {
+                    session.explanation = Some(explanation);
+                }
+                self.session_bar.observe_log(&key, line);
+            }
+        }
+        if self.log_viewer_shows(&key) {
+            self.log_viewer.emit(LogViewerMsg::Append { key: key.clone(), lines: lines.clone() });
+        }
+        self.logs.extend(&key, lines);
+    }
+
     fn handle_session_event(&mut self, key: String, generation: u64, event: SessionEvent, sender: &ComponentSender<Self>) {
         let current = self.sessions.get(&key).is_some_and(|s| s.generation == generation);
         match event {
-            SessionEvent::Log(line) => {
-                if current {
-                    if let Some(explanation) = freerdp::explain_log_line(&line) {
-                        self.sessions.get_mut(&key).unwrap().explanation = Some(explanation);
-                    }
-                    self.session_bar.observe_log(&key, &line);
-                }
-                self.logs.push(&key, line.clone());
-                self.log_viewer.emit(LogViewerMsg::Append { key, line });
-            }
+            SessionEvent::Log(line) => self.handle_session_logs(key, generation, vec![line]),
             SessionEvent::Connected if current => {
                 let session = self.sessions.get_mut(&key).unwrap();
                 if !session.connected {
@@ -540,7 +587,9 @@ impl App {
             SessionEvent::Exited { code } if current => {
                 self.session_bar.remove(&key);
                 self.logs.push(&key, exit_line(code));
-                self.log_viewer.emit(LogViewerMsg::Append { key: key.clone(), line: exit_line(code) });
+                if self.log_viewer_shows(&key) {
+                    self.log_viewer.emit(LogViewerMsg::Append { key: key.clone(), lines: vec![exit_line(code)] });
+                }
                 let session = self.sessions.get(&key).unwrap();
                 let exit = ExitInfo {
                     connected: session.connected,
@@ -672,6 +721,7 @@ impl Component for App {
             titles: HashMap::new(),
             logs: LogStore::default(),
             log_viewer,
+            log_viewer_key: None,
             session_bar: SessionBar::new(sender.clone()),
             next_generation: 0,
         };
@@ -764,7 +814,16 @@ impl Component for App {
                         self.toast(&format!("{} uses the default settings again.", self.title_of(&key)));
                     }
                 }
+                CardOutput::ShowSessionBar(key) => {
+                    if !self.session_bar.show(&key) {
+                        self.toast(&format!(
+                            "{} has no connection bar: it is off in its settings or not available for this session.",
+                            self.title_of(&key)
+                        ));
+                    }
+                }
                 CardOutput::ViewLog(key) => {
+                    self.log_viewer_key = Some(key.clone());
                     self.log_viewer.emit(LogViewerMsg::Show {
                         title: self.title_of(&key),
                         lines: self.logs.lines(&key),
@@ -1034,9 +1093,26 @@ impl Component for App {
                 }
             }
             Cmd::Session { key, generation, event } => self.handle_session_event(key, generation, event, &sender),
+            Cmd::SessionLogs { key, generation, lines } => self.handle_session_logs(key, generation, lines),
             Cmd::ClientsDetected(clients) => self.clients = clients,
             Cmd::Toast(text) => self.toast(&text),
             Cmd::Nothing => {}
+        }
+    }
+
+    fn update_cmd_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        message: Self::CommandOutput,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        // Log batches and no-ops change nothing `AppWidgets::sync` reads, so
+        // a busy session log does not re-sync the whole window.
+        let view_unchanged = matches!(message, Cmd::SessionLogs { .. } | Cmd::Nothing);
+        self.update_cmd(message, sender.clone(), root);
+        if !view_unchanged {
+            self.update_view(widgets, sender);
         }
     }
 
@@ -1047,5 +1123,23 @@ impl Component for App {
     fn shutdown(&mut self, _widgets: &mut Self::Widgets, _output: relm4::Sender<Self::Output>) {
         self.session_bar.clear();
         self.stop_all_sessions();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_hint_names_pacing_and_frame_ack() {
+        let mut settings = ConnectionSettings::default();
+        assert_eq!(session_profile_hint(&settings), "AVC 4:4:4");
+        settings.graphics.frame_pacing = FramePacing::Unthrottled;
+        assert_eq!(session_profile_hint(&settings), "AVC 4:4:4 · Low latency");
+        settings.advanced.suspend_frame_ack = true;
+        assert_eq!(session_profile_hint(&settings), "AVC 4:4:4 · Low latency · No frame ack");
+        settings.graphics.codec = GraphicsCodec::Legacy;
+        settings.graphics.frame_pacing = FramePacing::Auto;
+        assert_eq!(session_profile_hint(&settings), "Legacy");
     }
 }

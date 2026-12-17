@@ -8,6 +8,10 @@ FREERDP_REPO="${FREERDP_REPO:-https://github.com/FreeRDP/FreeRDP.git}"
 PREFIX="${HOME}/.local/lib/cloudrdpapp/freerdp"
 CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/cloudrdpapp/freerdp-build"
 CLEAN=0
+RUN_TESTS=0
+# Target ISA for the codec hot paths (RemoteFX/progressive/ClearCodec, primitives).
+# Override with CLOUDRDP_MARCH=<arch>; set it empty to build without -march.
+CLOUDRDP_MARCH="${CLOUDRDP_MARCH-x86-64-v3}"
 
 usage() {
     cat <<'EOF'
@@ -20,7 +24,18 @@ capsets, Opus/AAC audio, RDPEUDP, and FFmpeg HWACCEL support).
 Options:
   --prefix <dir>     Install prefix (default: ~/.local/lib/cloudrdpapp/freerdp)
   --clean            Wipe the cached build directory before configuring
+  --test             Configure with BUILD_TESTING=ON and run TestFreeRDPCodecProgressive
+                     via ctest after the build (default: tests off)
   -h, --help         Show this help and exit
+
+Environment:
+  CLOUDRDP_MARCH     -march value for C/C++ (default: x86-64-v3; empty disables it).
+                     Appended to any CFLAGS/CXXFLAGS already in the environment.
+  FREERDP_TAG        FreeRDP release tag to build (default: 3.33.1)
+  FREERDP_REPO       FreeRDP git repository URL
+
+The WinPR thread pool default max is raised to 32 threads
+(WINPR_THREADPOOL_DEFAULT_MAX_COUNT) for parallel tile decoding.
 EOF
 }
 
@@ -37,6 +52,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --clean)
             CLEAN=1
+            shift
+            ;;
+        --test)
+            RUN_TESTS=1
             shift
             ;;
         -h|--help)
@@ -119,8 +138,21 @@ if [[ "$OPT_DAV1D" == "ON" || "$OPT_AOM" == "ON" ]]; then
     OPT_AV1="ON"
 fi
 
+BUILD_TESTING="OFF"
+if (( RUN_TESTS )); then
+    BUILD_TESTING="ON"
+fi
+
+C_FLAGS="${CFLAGS:-}"
+CXX_FLAGS="${CXXFLAGS:-}"
+if [[ -n "${CLOUDRDP_MARCH}" ]]; then
+    C_FLAGS="${C_FLAGS:+${C_FLAGS} }-march=${CLOUDRDP_MARCH}"
+    CXX_FLAGS="${CXX_FLAGS:+${CXX_FLAGS} }-march=${CLOUDRDP_MARCH}"
+fi
+
 echo "Configuring FreeRDP ${FREERDP_TAG} (Generator: ${GENERATOR}, Prefix: ${PREFIX})..."
-echo "  Features: GFX_AZURE=ON RDPEUDP=ON FFMPEG_HWACCEL=ON OPUS=${OPT_OPUS} FDK_AAC=${OPT_FDK_AAC} SOXR=${OPT_SOXR} AV1=${OPT_AV1} RDPECAM=ON RDPEWA=${OPT_RDPEWA}"
+echo "  Features: GFX_AZURE=OFF RDPEUDP=ON FFMPEG_HWACCEL=ON OPUS=${OPT_OPUS} FDK_AAC=${OPT_FDK_AAC} SOXR=${OPT_SOXR} AV1=${OPT_AV1} RDPECAM=ON RDPEWA=${OPT_RDPEWA}"
+echo "  Tuning: MARCH=${CLOUDRDP_MARCH:-<none>} THREADPOOL_MAX=32 BUILD_TESTING=${BUILD_TESTING}"
 
 cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G "${GENERATOR}" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -129,7 +161,10 @@ cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G "${GENERATOR}" \
     -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=OFF \
     -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE \
-    -DBUILD_TESTING=OFF \
+    -DBUILD_TESTING="${BUILD_TESTING}" \
+    -DCMAKE_C_FLAGS="${C_FLAGS}" \
+    -DCMAKE_CXX_FLAGS="${CXX_FLAGS}" \
+    -DWINPR_THREADPOOL_DEFAULT_MAX_COUNT=32 \
     -DWITH_BINARY_VERSIONING=ON \
     -DWITH_CLIENT=ON \
     -DWITH_CLIENT_SDL=ON \
@@ -144,7 +179,7 @@ cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G "${GENERATOR}" \
     -DWITH_SAMPLE=OFF \
     -DWITH_MANPAGES=OFF \
     -DWITH_AAD=ON \
-    -DWITH_GFX_AZURE=ON \
+    -DWITH_GFX_AZURE=OFF \
     -DWITH_RDPEUDP=ON \
     -DWITH_FFMPEG=ON \
     -DWITH_FFMPEG_HWACCEL=ON \
@@ -173,6 +208,11 @@ cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G "${GENERATOR}" \
 
 echo "Building FreeRDP..."
 cmake --build "${BUILD_DIR}" --parallel
+
+if (( RUN_TESTS )); then
+    echo "Running TestFreeRDPCodecProgressive..."
+    ctest --test-dir "${BUILD_DIR}" --output-on-failure -R '^TestFreeRDPCodecProgressive$'
+fi
 
 echo "Installing patched FreeRDP to ${PREFIX}..."
 rm -f "${PREFIX}/bin/sdl-freerdp" "${PREFIX}/bin/xfreerdp" "${PREFIX}/bin/wlfreerdp"

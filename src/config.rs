@@ -49,11 +49,12 @@ pub enum ConnectionBar {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum UltrawideSplit {
-    /// Report the physical monitor as one display (default).
-    #[default]
+    /// Report the physical monitor as one display.
     Off,
     /// Split automatically when the monitor is wider than 4096 px (e.g.
-    /// 7680×2160 becomes two seamless 3840×2160 virtual monitors inside one window).
+    /// 7680×2160 becomes two seamless 3840×2160 virtual monitors inside one
+    /// window). The default: each half stays within the H.264 size limit.
+    #[default]
     Auto,
     /// Always split into 2 equal side-by-side virtual monitors.
     Two,
@@ -152,15 +153,16 @@ impl NetworkProfile {
     }
 }
 
-/// How FreeRDP acknowledges decoded graphics frames back to the server.
+/// How the local client presents decoded frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum FramePacing {
-    /// Acknowledge every frame (standard RDP flow control).
+    /// Present in step with the display (VSync).
     #[default]
     Auto,
-    /// Suspend per-frame acknowledgements (`/gfx:...,frame-ack:off`) so the
-    /// server streams updates without waiting on every round-trip ack.
+    /// Present without waiting for VSync (`FREERDP_SDL_VSYNC=0` on the
+    /// patched SDL client and cloudrdp-engine). Frame acknowledgements stay
+    /// on; see [`AdvancedSettings::suspend_frame_ack`].
     Unthrottled,
 }
 
@@ -489,7 +491,12 @@ pub struct AdvancedSettings {
     pub auto_reconnect: bool,
     /// Attempt direct UDP 3390 (`MS-RDPEMT`) to AVD session hosts on managed
     /// networks / VPNs, falling back to the TCP WebSocket gateway if blocked.
+    /// Off by default: it cannot work over the internet and its name lookup
+    /// delays the connection.
     pub udp_shortpath: bool,
+    /// Expert: suspend GFX frame acknowledgements (`/gfx:...,frame-ack:off`).
+    /// Removes the server's flow control, so it can flood the connection.
+    pub suspend_frame_ack: bool,
     pub log_level: LogLevel,
     /// Extra FreeRDP arguments, appended last so they win.
     pub extra_args: String,
@@ -509,6 +516,7 @@ impl Default for AdvancedSettings {
             grab_keyboard: true,
             auto_reconnect: true,
             udp_shortpath: false,
+            suspend_frame_ack: false,
             log_level: LogLevel::Info,
             extra_args: String::new(),
         }
@@ -588,6 +596,7 @@ mod tests {
         assert_eq!(s.display.mode, DisplayMode::Fullscreen);
         assert_eq!(s.display.scale, ScaleMode::Auto);
         assert_eq!(s.display.connection_bar, ConnectionBar::AutoHide);
+        assert_eq!(s.display.ultrawide_split, UltrawideSplit::Off);
         assert_eq!(s.graphics.codec, GraphicsCodec::Avc444);
         assert_eq!(s.graphics.network, NetworkProfile::Auto);
         assert_eq!(s.graphics.frame_pacing, FramePacing::Auto);
@@ -599,6 +608,8 @@ mod tests {
         assert_eq!(s.advanced.connect_auth, ConnectAuth::Silent);
         assert_eq!(s.advanced.render_driver, RenderDriver::Auto);
         assert_eq!(s.advanced.hotkeys, HotkeyModifier::RightCtrl);
+        assert!(!s.advanced.udp_shortpath);
+        assert!(!s.advanced.suspend_frame_ack);
         assert_eq!(HotkeyModifier::RightCtrl.sdl_mask(), Some(&["KMOD_RCTRL"][..]));
         assert_eq!(HotkeyModifier::RightCtrl.hint(), Some("Right Ctrl"));
         assert_eq!(HotkeyModifier::Disabled.hint(), None);
@@ -646,6 +657,22 @@ mod tests {
         assert_eq!(config.defaults.display.connection_bar, ConnectionBar::AutoHide);
         assert_eq!(config.defaults.graphics, GraphicsSettings::default());
         assert_eq!(config.defaults.advanced.hotkeys, HotkeyModifier::RightCtrl);
+    }
+
+    #[test]
+    fn older_files_without_new_fields_load_with_defaults() {
+        // Written before `suspend_frame_ack` existed, with the old low-latency pacing.
+        let json = r#"{"defaults":{"graphics":{"frame_pacing":"unthrottled"},"advanced":{"udp_shortpath":true}}}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(config.defaults.graphics.frame_pacing, FramePacing::Unthrottled);
+        assert!(config.defaults.advanced.udp_shortpath);
+        assert!(!config.defaults.advanced.suspend_frame_ack);
+        assert_eq!(config.defaults.display.ultrawide_split, UltrawideSplit::Off);
+        // An explicit choice is kept.
+        let json = r#"{"defaults":{"display":{"ultrawide_split":"off"},"advanced":{"suspend_frame_ack":true}}}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(config.defaults.display.ultrawide_split, UltrawideSplit::Off);
+        assert!(config.defaults.advanced.suspend_frame_ack);
     }
 
     #[test]

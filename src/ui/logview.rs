@@ -26,6 +26,14 @@ impl LogStore {
         lines.push_back(line);
     }
 
+    /// Add several lines at once, keeping only the newest [`MAX_LINES`].
+    pub fn extend(&mut self, key: &str, new: impl IntoIterator<Item = String>) {
+        let lines = self.lines.entry(key.to_owned()).or_default();
+        lines.extend(new);
+        let excess = lines.len().saturating_sub(MAX_LINES);
+        lines.drain(..excess);
+    }
+
     /// Mark the start of a new session in the log.
     pub fn begin_session(&mut self, key: &str, title: &str) {
         let stamp = glib_time();
@@ -62,8 +70,8 @@ pub struct LogViewer {
 #[derive(Debug)]
 pub enum LogViewerMsg {
     Show { key: String, title: String, lines: Vec<String>, file: Option<PathBuf> },
-    /// A new line for `key`; ignored unless that resource is shown.
-    Append { key: String, line: String },
+    /// New lines for `key`; ignored unless that resource is shown.
+    Append { key: String, lines: Vec<String> },
     /// The log file of the shown resource changed (a new session started).
     SetFile { key: String, file: PathBuf },
     OpenFile,
@@ -153,14 +161,15 @@ impl Component for LogViewer {
                 root.present();
                 scroll_to_end(widgets);
             }
-            LogViewerMsg::Append { key, line } => {
-                if self.key.as_deref() != Some(key.as_str()) || !root.is_visible() {
+            LogViewerMsg::Append { key, lines } => {
+                if self.key.as_deref() != Some(key.as_str()) || !root.is_visible() || lines.is_empty() {
                     return;
                 }
+                // One insert, one trim and one scroll per batch.
+                let mut text = lines.join("\n");
+                text.push('\n');
                 let mut end = widgets.buffer.end_iter();
-                widgets.buffer.insert(&mut end, &line);
-                let mut end = widgets.buffer.end_iter();
-                widgets.buffer.insert(&mut end, "\n");
+                widgets.buffer.insert(&mut end, &text);
                 // Keep the window as bounded as the store.
                 let excess = widgets.buffer.line_count() - MAX_LINES as i32 - 1;
                 if excess > 0 {
@@ -216,6 +225,19 @@ mod tests {
         assert_eq!(lines.last().unwrap(), &format!("line {}", MAX_LINES + 9));
         assert_eq!(store.lines("b"), ["other"]);
         assert!(store.lines("missing").is_empty());
+    }
+
+    #[test]
+    fn extend_keeps_order_and_the_limit() {
+        let mut store = LogStore::default();
+        store.push("a", "first".into());
+        store.extend("a", ["second".to_owned(), "third".to_owned()]);
+        assert_eq!(store.lines("a"), ["first", "second", "third"]);
+        store.extend("a", (0..MAX_LINES + 5).map(|i| format!("line {i}")));
+        let lines = store.lines("a");
+        assert_eq!(lines.len(), MAX_LINES);
+        assert_eq!(lines[0], "line 5");
+        assert_eq!(lines.last().unwrap(), &format!("line {}", MAX_LINES + 4));
     }
 
     #[test]

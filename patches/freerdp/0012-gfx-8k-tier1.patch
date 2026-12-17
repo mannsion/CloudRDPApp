@@ -1,0 +1,151 @@
+diff --git a/libfreerdp/codec/h264_ffmpeg.c b/libfreerdp/codec/h264_ffmpeg.c
+index 54fc687..00ac379 100644
+--- a/libfreerdp/codec/h264_ffmpeg.c
++++ b/libfreerdp/codec/h264_ffmpeg.c
+@@ -1420,15 +1420,12 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
+ 	}
+ #endif
+ 
+-#ifdef WITH_FFMPEG_HWACCEL
+-		if (!sys->hwctx)
+-#endif
+-		{
+-			/* Slice-based multithreading parallelizes high-resolution H.264 frames across
+-			 * CPU cores without adding the multi-frame buffering delay of FF_THREAD_FRAME. */
+-			sys->codecDecoderContext->thread_type = FF_THREAD_SLICE;
+-			sys->codecDecoderContext->thread_count = 0;
+-		}
++		/* Slice-based multithreading parallelizes high-resolution H.264 frames across
++		 * CPU cores without adding the multi-frame buffering delay of FF_THREAD_FRAME.
++		 * Set unconditionally: with a hwctx, libavcodec silently falls back to software
++		 * for streams the HW decoder rejects and would then run single-threaded. */
++		sys->codecDecoderContext->thread_type = FF_THREAD_SLICE;
++		sys->codecDecoderContext->thread_count = 0;
+ 
+ 		if (avcodec_open2(sys->codecDecoderContext, sys->codecDecoder, nullptr) < 0)
+ 		{
+diff --git a/libfreerdp/codec/progressive.c b/libfreerdp/codec/progressive.c
+index 6a400b7..0ecb047 100644
+--- a/libfreerdp/codec/progressive.c
++++ b/libfreerdp/codec/progressive.c
+@@ -1347,13 +1347,21 @@ WINPR_ATTR_NODISCARD
+ static inline BOOL progressive_rfx_upgrade_coefficient(INT16* WINPR_RESTRICT coefficient,
+                                                        int32_t input, UINT32 shift)
+ {
+-	const int64_t val = *coefficient + input * (1LL << shift);
+-	if ((val > INT16_MAX) || (val < INT16_MIN))
++	int64_t val = *coefficient + input * (1LL << shift);
++	/* A coefficient leaving the INT16 range is a (lossy) encoder artefact, not a
++	 * protocol violation: saturate like the reference decoder does instead of
++	 * failing the whole tile (and with it the frame). */
++	if (val > INT16_MAX)
+ 	{
+-		WLog_ERR(TAG, "upgrade: %d <= %" PRId64 " <= %d", INT16_MIN, val, INT16_MAX);
+-		return FALSE;
++		WLog_DBG(TAG, "upgrade: saturating %" PRId64 " to %d", val, INT16_MAX);
++		val = INT16_MAX;
++	}
++	else if (val < INT16_MIN)
++	{
++		WLog_DBG(TAG, "upgrade: saturating %" PRId64 " to %d", val, INT16_MIN);
++		val = INT16_MIN;
+ 	}
+-	*coefficient = WINPR_ASSERTING_INT_CAST(INT16, val);
++	*coefficient = (INT16)val;
+ 	return TRUE;
+ }
+ 
+diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
+index dec3a30..0d7af79 100644
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -32,12 +32,14 @@
+ #include <freerdp/gdi/region.h>
+ #include <freerdp/utils/gfx.h>
+ #include <math.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #define TAG FREERDP_TAG("gdi")
+ 
+ /* Maximum number of rectangles kept in gdiGfxSurface::invalidRegion before it is replaced by its
+  * bounding box. */
+-#define GDI_GFX_MAX_INVALID_RECTS 256
++#define GDI_GFX_MAX_INVALID_RECTS 4096
+ 
+ WINPR_ATTR_NODISCARD
+ static BOOL is_rect_valid(const RECTANGLE_16* rect, size_t width, size_t height)
+@@ -109,6 +111,23 @@ static BOOL gdi_surface_invalidate_rect(gdiGfxSurface* surface, const RECTANGLE_
+ 	return region16_union_rect(region, region, &extents);
+ }
+ 
++/* FREERDP_H264_HWACCEL=1 forces hardware H.264 decoding even with the software GDI,
++ * otherwise hardware decoding follows !FreeRDP_SoftwareGdi as upstream does. */
++static UINT32 gdi_gfx_h264_hwaccel(rdpGdi* gdi)
++{
++	static int forced = -1;
++	if (forced < 0)
++	{
++		const char* env = getenv("FREERDP_H264_HWACCEL");
++		forced = (env && (strcmp(env, "1") == 0)) ? 1 : 0;
++	}
++	if (forced > 0)
++		return TRUE;
++
++	WINPR_ASSERT(gdi);
++	return (UINT32)(freerdp_settings_get_bool(gdi->context->settings, FreeRDP_SoftwareGdi) == 0);
++}
++
+ WINPR_ATTR_NODISCARD
+ static DWORD gfx_align_scanline(DWORD widthInBytes, DWORD alignment)
+ {
+@@ -761,8 +780,7 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		}
+ 
+ 		if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
+-		                             (UINT32)freerdp_settings_get_bool(gdi->context->settings,
+-		                                                               FreeRDP_SoftwareGdi) == 0))
++		                             gdi_gfx_h264_hwaccel(gdi)))
+ 			return ERROR_INTERNAL_ERROR;
+ 
+ 		if (!h264_context_reset(surface->h264, surface->width, surface->height))
+@@ -855,8 +873,7 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		}
+ 
+ 		if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
+-		                             (UINT32)freerdp_settings_get_bool(gdi->context->settings,
+-		                                                               FreeRDP_SoftwareGdi) == 0))
++		                             gdi_gfx_h264_hwaccel(gdi)))
+ 			return ERROR_INTERNAL_ERROR;
+ 		if (!h264_context_reset(surface->h264, surface->width, surface->height))
+ 			return ERROR_INTERNAL_ERROR;
+@@ -1181,16 +1198,23 @@ static UINT gdi_SurfaceCommand_Progressive(rdpGdi* gdi, RdpgfxClientContext* con
+ 
+ 	if (rc < 0)
+ 	{
+-		WLog_ERR(TAG, "progressive_decompress failure: %" PRId32 "", rc);
+-		goto fail;
++		/* A single bad tile/region must not abort the rest of the PDU batch (EndFrame
++		 * included): log, still present whatever was decoded, and keep going. */
++		WLog_WARN(TAG,
++		          "progressive_decompress failure: %" PRId32 " (surfaceId=%" PRIu16
++		          ", contextId=%" PRIu32 ", frameId=%" PRIu32 "), applying partial update",
++		          rc, surfaceId, cmd->contextId, gdi->frameId);
+ 	}
+ 
+ 	rects = region16_rects(&invalidRegion, &nrRects);
+-	status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context, surface->surfaceId,
+-	                      nrRects, rects);
++	if ((rc >= 0) || (nrRects > 0))
++	{
++		status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context,
++		                      surface->surfaceId, nrRects, rects);
+ 
+-	if (status != CHANNEL_RC_OK)
+-		goto fail;
++		if (status != CHANNEL_RC_OK)
++			goto fail;
++	}
+ 
+ 	status = ERROR_INTERNAL_ERROR;
+ 	for (UINT32 x = 0; x < nrRects; x++)

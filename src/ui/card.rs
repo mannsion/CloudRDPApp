@@ -46,6 +46,8 @@ pub enum CardOutput {
     Settings(String),
     Reset(String),
     ViewLog(String),
+    /// Bring back the auto-hidden connection bar of a running session.
+    ShowSessionBar(String),
 }
 
 pub struct CardWidgets {
@@ -74,6 +76,7 @@ impl Card {
         }
         menu.append_section(None, &main);
         let session = gio::Menu::new();
+        session.append(Some("Show connection bar"), Some("card.show-bar"));
         session.append(Some("View log"), Some("card.log"));
         session.append(Some("Disconnect"), Some("card.disconnect"));
         menu.append_section(None, &session);
@@ -234,6 +237,7 @@ impl FactoryComponent for Card {
             ("reset", CardOutput::Reset),
             ("log", CardOutput::ViewLog),
             ("disconnect", CardOutput::Disconnect),
+            ("show-bar", CardOutput::ShowSessionBar),
         ] {
             let action = gio::SimpleAction::new(name, None);
             let sender = sender.clone();
@@ -290,8 +294,10 @@ impl FactoryComponent for Card {
             widgets.menu_override = Some(self.has_override);
         }
         let active = self.state.is_active();
-        if let Some(action) = widgets.actions.lookup_action("disconnect") {
-            action.downcast::<gio::SimpleAction>().unwrap().set_enabled(active);
+        for name in ["disconnect", "show-bar"] {
+            if let Some(action) = widgets.actions.lookup_action(name) {
+                action.downcast::<gio::SimpleAction>().unwrap().set_enabled(active);
+            }
         }
         widgets.main_button.set_tooltip_text(Some(&match &self.state {
             CardState::Connected => format!("{} is connected", self.resource.title),

@@ -1,0 +1,99 @@
+diff --git a/channels/audin/client/pulse/audin_pulse.c b/channels/audin/client/pulse/audin_pulse.c
+index 3bbb271..d623a3d 100644
+--- a/channels/audin/client/pulse/audin_pulse.c
++++ b/channels/audin/client/pulse/audin_pulse.c
+@@ -324,30 +324,45 @@ static void audin_pulse_stream_state_callback(pa_stream* stream, void* userdata)
+ 
+ static void audin_pulse_stream_request_callback(pa_stream* stream, size_t length, void* userdata)
+ {
+-	const void* data = nullptr;
+ 	AudinPulseDevice* pulse = (AudinPulseDevice*)userdata;
+ 	UINT error = CHANNEL_RC_OK;
+ 
+-	if (pa_stream_peek(stream, &data, &length) < 0)
++	WINPR_UNUSED(length);
++
++	/* Drain all currently readable fragments (bounded so control events cannot starve).
++	 * Only peeking once per callback leaves queued fragments sitting in PipeWire/Pulse
++	 * whenever a quantum exceeds fragsize or a brief TCP write stalls the callback. */
++	for (size_t drained = 0; (drained < 32) && (pulse->stream == stream); drained++)
+ 	{
+-		WLog_Print(pulse->log, WLOG_WARN, "pa_stream_peek failed (%d)",
+-		           pa_context_errno(pulse->context));
+-		return;
+-	}
++		const void* data = nullptr;
++		size_t nbytes = 0;
+ 
+-	/* length == 0: buffer empty, no fragment to drop.
+-	 * data == nullptr with length > 0: a hole in the record stream (e.g. the
+-	 * capture device vanished); it carries no samples, only drop it. */
+-	if (length == 0)
+-		return;
++		if (pa_stream_peek(stream, &data, &nbytes) < 0)
++		{
++			WLog_Print(pulse->log, WLOG_WARN, "pa_stream_peek failed (%d)",
++			           pa_context_errno(pulse->context));
++			return;
++		}
+ 
+-	if (data)
+-		error = IFCALLRESULT(CHANNEL_RC_OK, pulse->receive, &pulse->format, data, length,
+-		                     pulse->user_data);
+-	pa_stream_drop(stream);
++		/* nbytes == 0: buffer empty, no fragment to drop.
++		 * data == nullptr with nbytes > 0: a hole in the record stream (e.g. the
++		 * capture device vanished); it carries no samples, only drop it. */
++		if (nbytes == 0)
++			break;
+ 
+-	if (error && pulse->rdpcontext)
+-		setChannelError(pulse->rdpcontext, error, "audin_pulse_thread_func reported an error");
++		if (data)
++			error = IFCALLRESULT(CHANNEL_RC_OK, pulse->receive, &pulse->format, data, nbytes,
++			                     pulse->user_data);
++		pa_stream_drop(stream);
++
++		if (error)
++		{
++			if (pulse->rdpcontext)
++				setChannelError(pulse->rdpcontext, error,
++				                "audin_pulse_thread_func reported an error");
++			return;
++		}
++	}
+ }
+ 
+ /**
+@@ -413,19 +428,28 @@ static UINT audin_pulse_open(IAudinDevice* device, AudinReceive receive, void* u
+ 	pulse->bytes_per_frame = pa_frame_size(&pulse->sample_spec);
+ 	pa_stream_set_state_callback(pulse->stream, audin_pulse_stream_state_callback, pulse);
+ 	pa_stream_set_read_callback(pulse->stream, audin_pulse_stream_request_callback, pulse);
+-	buffer_attr.maxlength = (UINT32)-1;
+ 	buffer_attr.tlength = (UINT32)-1;
+ 	buffer_attr.prebuf = (UINT32)-1;
+ 	buffer_attr.minreq = (UINT32)-1;
+-	/* 500ms latency */
+ 	const size_t frag = pulse->bytes_per_frame * pulse->frames_per_packet;
+ 	WINPR_ASSERT(frag <= UINT32_MAX);
+ 	buffer_attr.fragsize = (uint32_t)frag;
+ 
+-	if (buffer_attr.fragsize % pulse->format.nBlockAlign)
++	if (pulse->format.nBlockAlign && (buffer_attr.fragsize % pulse->format.nBlockAlign))
+ 		buffer_attr.fragsize +=
+ 		    pulse->format.nBlockAlign - buffer_attr.fragsize % pulse->format.nBlockAlign;
+ 
++	/* Cap capture buffer to ~250ms (at least 8 fragments) instead of the server default
++	 * (~4 MB / >20s) so a brief network stall cannot build up seconds of stale mic lag. */
++	const size_t target_max = (size_t)pulse->sample_spec.rate * pulse->bytes_per_frame / 4;
++	size_t max_bytes = (size_t)buffer_attr.fragsize * 8;
++	if (target_max > max_bytes)
++		max_bytes = target_max;
++	if (pulse->format.nBlockAlign && (max_bytes % pulse->format.nBlockAlign))
++		max_bytes += pulse->format.nBlockAlign - (max_bytes % pulse->format.nBlockAlign);
++	buffer_attr.maxlength =
++	    ((max_bytes > 0) && (max_bytes <= UINT32_MAX)) ? (uint32_t)max_bytes : (UINT32)-1;
++
+ 	if (pa_stream_connect_record(pulse->stream, pulse->device_name, &buffer_attr,
+ 	                             PA_STREAM_ADJUST_LATENCY) < 0)
+ 	{

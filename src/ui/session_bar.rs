@@ -2,6 +2,12 @@
 //!
 //! Uses `gtk4-layer-shell` to render a single shared overlay bar at the top edge
 //! of the screen without stealing keyboard focus from the remote desktop.
+//!
+//! In auto-hide mode the bar is shown for a few seconds and then unmapped
+//! completely: any mapped overlay surface, however small, stops the
+//! compositor from scanning the full-screen session window out directly.
+//! [`SessionBar::show`] (the desktop card's "Show connection bar") brings it
+//! back. Pinned bars stay mapped.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,7 +23,8 @@ use crate::config::ConnectionBar;
 use crate::consts;
 
 const COLLAPSE_LEAVE_MS: u64 = 400;
-const COLLAPSE_INITIAL_MS: u64 = 2500;
+/// How long an auto-hide bar stays after it appears.
+const COLLAPSE_INITIAL_MS: u64 = 3000;
 
 #[derive(Debug, Clone)]
 struct SessionEntry {
@@ -44,7 +51,6 @@ struct BarData {
 #[derive(Clone)]
 struct BarUi {
     window: gtk::Window,
-    stack: gtk::Stack,
     pin_button: gtk::ToggleButton,
     dot: gtk::Box,
     title_label: gtk::Label,
@@ -56,7 +62,6 @@ struct BarUi {
 #[derive(Clone)]
 struct WeakBarUi {
     window: gtk::glib::WeakRef<gtk::Window>,
-    stack: gtk::glib::WeakRef<gtk::Stack>,
     pin_button: gtk::glib::WeakRef<gtk::ToggleButton>,
     dot: gtk::glib::WeakRef<gtk::Box>,
     title_label: gtk::glib::WeakRef<gtk::Label>,
@@ -69,7 +74,6 @@ impl BarUi {
     fn downgrade(&self) -> WeakBarUi {
         WeakBarUi {
             window: self.window.downgrade(),
-            stack: self.stack.downgrade(),
             pin_button: self.pin_button.downgrade(),
             dot: self.dot.downgrade(),
             title_label: self.title_label.downgrade(),
@@ -84,7 +88,6 @@ impl WeakBarUi {
     fn upgrade(&self) -> Option<BarUi> {
         Some(BarUi {
             window: self.window.upgrade()?,
-            stack: self.stack.upgrade()?,
             pin_button: self.pin_button.upgrade()?,
             dot: self.dot.upgrade()?,
             title_label: self.title_label.upgrade()?,
@@ -169,9 +172,26 @@ impl SessionBar {
         if let Some(ui) = &self.ui {
             sync_ui(ui, &self.data);
             expand(ui, &self.data);
-            ui.window.present();
             schedule_collapse(ui, &self.data, COLLAPSE_INITIAL_MS);
         }
+    }
+
+    /// Show the bar again for `key` (auto-hide bars hide again after a few
+    /// seconds). False when this session has no bar: it is off, the session
+    /// is a RemoteApp or not an SDL session, or layer-shell is unavailable.
+    pub fn show(&mut self, key: &str) -> bool {
+        let Some(ui) = &self.ui else { return false };
+        {
+            let mut data = self.data.borrow_mut();
+            if !data.entries.iter().any(|e| e.key == key) {
+                return false;
+            }
+            data.active_key = Some(key.to_owned());
+        }
+        sync_ui(ui, &self.data);
+        expand(ui, &self.data);
+        schedule_collapse(ui, &self.data, COLLAPSE_INITIAL_MS);
+        true
     }
 
     /// Observe a FreeRDP log line to populate live session telemetry in the bar tooltip.
@@ -289,14 +309,6 @@ fn build_overlay(sender: &ComponentSender<App>, data: &Rc<RefCell<BarData>>) -> 
         return None;
     }
 
-    let handle = gtk::Box::builder()
-        .width_request(140)
-        .height_request(6)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Start)
-        .css_classes(["session-bar-handle"])
-        .build();
-
     let pin_button = gtk::ToggleButton::builder()
         .icon_name("view-pin-symbolic")
         .tooltip_text("Pin connection bar")
@@ -368,22 +380,13 @@ fn build_overlay(sender: &ComponentSender<App>, data: &Rc<RefCell<BarData>>) -> 
     pill.append(&log_button);
     pill.append(&disconnect_button);
 
-    let stack = gtk::Stack::builder()
-        .vhomogeneous(false)
-        .hhomogeneous(false)
-        .transition_type(gtk::StackTransitionType::None)
-        .build();
-    stack.add_named(&handle, Some("handle"));
-    stack.add_named(&pill, Some("bar"));
-    stack.set_visible_child_name("bar");
-
     let root = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(0)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Start)
         .build();
-    root.append(&stack);
+    root.append(&pill);
 
     let motion = gtk::EventControllerMotion::new();
     root.add_controller(motion.clone());
@@ -391,7 +394,6 @@ fn build_overlay(sender: &ComponentSender<App>, data: &Rc<RefCell<BarData>>) -> 
 
     let ui = BarUi {
         window,
-        stack,
         pin_button,
         dot,
         title_label,
@@ -619,16 +621,19 @@ fn cancel_collapse(data: &Rc<RefCell<BarData>>) {
 
 fn expand(ui: &BarUi, data: &Rc<RefCell<BarData>>) {
     cancel_collapse(data);
-    ui.stack.set_visible_child_name("bar");
-    ui.window.set_default_size(1, 1);
+    if !ui.window.is_visible() {
+        ui.window.set_default_size(1, 1);
+        ui.window.present();
+    }
 }
 
+/// Unmap the bar entirely (not just shrink it), so no overlay surface stays
+/// above the full-screen session.
 fn collapse_now(ui: &BarUi, data: &Rc<RefCell<BarData>>) {
     if data.borrow().pinned {
         return;
     }
-    ui.stack.set_visible_child_name("handle");
-    ui.window.set_default_size(1, 1);
+    ui.window.set_visible(false);
 }
 
 fn schedule_collapse(ui: &BarUi, data: &Rc<RefCell<BarData>>, delay_ms: u64) {

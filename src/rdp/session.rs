@@ -211,35 +211,94 @@ fn emit_line(line: &str, events: &EventSink) {
     events(SessionEvent::Log(util::redact(line)));
 }
 
+/// Longest log line passed on; longer lines are cut (Trace logs can dump
+/// whole buffers on one line).
+pub const MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// Splits a byte stream into lines, keeping the unfinished tail between reads.
+#[derive(Debug, Default)]
+struct LineSplitter {
+    pending: Vec<u8>,
+    /// The current line was already passed on cut short; drop the rest of it.
+    skipping: bool,
+}
+
+impl LineSplitter {
+    /// Add `chunk` and pass on every complete line. One scan and one drain
+    /// per call, however many lines the chunk holds.
+    fn feed(&mut self, chunk: &[u8], emit: &mut impl FnMut(&str)) {
+        self.pending.extend_from_slice(chunk);
+        let mut start = 0;
+        while let Some(offset) = self.pending[start..].iter().position(|b| *b == b'\n') {
+            let end = start + offset;
+            if self.skipping {
+                self.skipping = false;
+            } else {
+                emit_bytes(&self.pending[start..end], emit);
+            }
+            start = end + 1;
+        }
+        if start < self.pending.len() && (self.skipping || self.pending.len() - start > MAX_LINE_BYTES) {
+            // A line without an end in sight: pass on its start now and drop
+            // the rest up to its newline, so the buffer stays bounded.
+            if !self.skipping {
+                emit_bytes(&self.pending[start..], emit);
+                self.skipping = true;
+            }
+            start = self.pending.len();
+        }
+        self.pending.drain(..start);
+    }
+
+    /// Pass on a last line that has no newline.
+    fn finish(&mut self, emit: &mut impl FnMut(&str)) {
+        if !self.skipping && !self.pending.is_empty() {
+            emit_bytes(&self.pending, emit);
+        }
+        self.pending.clear();
+        self.skipping = false;
+    }
+}
+
+fn emit_bytes(line: &[u8], emit: &mut impl FnMut(&str)) {
+    let cut = line.len() > MAX_LINE_BYTES;
+    let text = String::from_utf8_lossy(&line[..line.len().min(MAX_LINE_BYTES)]);
+    let text = text.trim_end();
+    if text.is_empty() {
+        return;
+    }
+    if cut {
+        emit(&format!("{text}…"));
+    } else {
+        emit(text);
+    }
+}
+
 /// Follow FreeRDP's log file until `done` flips, then drain what is left.
 async fn tail_log(path: PathBuf, events: EventSink, mut done: watch::Receiver<bool>) {
     let mut file: Option<tokio::fs::File> = None;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut splitter = LineSplitter::default();
+    let mut chunk: Vec<u8> = Vec::new();
+    let mut emit = |line: &str| emit_line(line, &events);
     loop {
         let finished = *done.borrow();
         if file.is_none() {
             file = tokio::fs::File::open(&path).await.ok();
         }
         if let Some(f) = file.as_mut() {
-            let mut chunk = Vec::new();
+            chunk.clear();
             if let Ok(read) = f.read_to_end(&mut chunk).await
                 && read > 0
             {
-                pending.extend_from_slice(&chunk);
+                splitter.feed(&chunk, &mut emit);
             }
-        }
-        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=pos).collect();
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim_end();
-            if !text.is_empty() {
-                emit_line(text, &events);
+            // Do not hold on to the capacity of one huge burst.
+            if chunk.capacity() > 4 * 1024 * 1024 {
+                chunk = Vec::new();
             }
         }
         if finished {
-            if !pending.is_empty() {
-                emit_line(String::from_utf8_lossy(&pending).trim_end(), &events);
-            }
+            splitter.finish(&mut emit);
             break;
         }
         tokio::select! {
@@ -322,6 +381,68 @@ mod tests {
             log_file: root.join("logs").join("session.log"),
             env: vec![("EXTRA_ENV".into(), "from-spec".into())],
         }
+    }
+
+    fn split(chunks: &[&[u8]]) -> Vec<String> {
+        let mut splitter = LineSplitter::default();
+        let mut out = Vec::new();
+        let mut emit = |line: &str| out.push(line.to_owned());
+        for chunk in chunks {
+            splitter.feed(chunk, &mut emit);
+        }
+        splitter.finish(&mut emit);
+        out
+    }
+
+    #[test]
+    fn lines_split_across_reads_are_joined() {
+        assert_eq!(split(&[b"first li", b"ne\nsec", b"ond\r\n", b"third\n"]), ["first line", "second", "third"]);
+        // The unfinished tail is kept, not emitted early.
+        let mut splitter = LineSplitter::default();
+        let mut out = Vec::new();
+        splitter.feed(b"one\ntw", &mut |l: &str| out.push(l.to_owned()));
+        assert_eq!(out, ["one"]);
+        assert_eq!(splitter.pending, b"tw");
+    }
+
+    #[test]
+    fn a_chunk_with_many_lines_is_split_in_order() {
+        let chunk: String = (0..10_000).map(|i| format!("line {i}\n\n")).collect();
+        let lines = split(&[chunk.as_bytes()]);
+        assert_eq!(lines.len(), 10_000);
+        assert_eq!(lines[0], "line 0");
+        assert_eq!(lines[9_999], "line 9999");
+    }
+
+    #[test]
+    fn a_last_line_without_newline_is_emitted_at_the_end() {
+        assert_eq!(split(&[b"done\nno newline  "]), ["done", "no newline"]);
+        assert!(split(&[b"\n\n  \n"]).is_empty());
+    }
+
+    #[test]
+    fn overlong_lines_are_cut() {
+        let long = "x".repeat(MAX_LINE_BYTES + 100);
+        let lines = split(&[format!("{long}\nnext\n").as_bytes()]);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_LINE_BYTES + "…".len());
+        assert!(lines[0].ends_with('…'));
+        assert_eq!(lines[1], "next");
+
+        // A runaway line without a newline is cut once and the buffer stays bounded.
+        let mut splitter = LineSplitter::default();
+        let mut out = Vec::new();
+        let mut emit = |l: &str| out.push(l.to_owned());
+        let block = vec![b'y'; MAX_LINE_BYTES];
+        for _ in 0..4 {
+            splitter.feed(&block, &mut emit);
+            assert!(splitter.pending.len() <= MAX_LINE_BYTES);
+        }
+        splitter.feed(b"tail\nafter\n", &mut emit);
+        splitter.finish(&mut emit);
+        assert_eq!(out.len(), 2, "{:?}", out.iter().map(String::len).collect::<Vec<_>>());
+        assert!(out[0].starts_with("yyy") && out[0].ends_with('…'));
+        assert_eq!(out[1], "after");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
